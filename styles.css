@@ -1,29 +1,5 @@
 /* ================= 基础 ================= */
-:root{
-  --bg:#f2f3f8;
-  --body:#e6e8f0;
-  --card:#fff;
-  --card2:#f7f8fc;
-  --text:#14161c;
-  --sub:#8b90a0;
-  --muted:#a0a5b3;
-  --line:#ecedf3;
-  --line2:#f5f6fa;
-  --topbar:rgba(255,255,255,.88);
-  --tabbar:rgba(255,255,255,.96);
-  --blue:#4354f0;
-  --blue2:#5a6cff;
-  --blue-soft:#eef0ff;
-  --red:#f04438;
-  --red-soft:#fff1f0;
-  --ch1:#4354f0;--ch2:#0ea5b7;--ch3:#0e9f6e;--ch4:#f4703a;--ch5:#8b5cf6;--ch6:#db2777;--ch7:#8a90a0;
-  --st-bar:linear-gradient(90deg,#7c8bff,#4354f0);
-  --st-bar-warn:linear-gradient(90deg,#ffb27a,#f4703a);
-  --st-bar-over:linear-gradient(90deg,#ff8a72,#f04438);
-  --radius:16px;
-  --safe-b:env(safe-area-inset-bottom,0px);
-  --safe-t:env(safe-area-inset-top,0px);
-}
+/* 配色与尺寸变量统一在下方「界面改版 · 山野手账」那一处 :root 定义（OPT-25 合并后只剩一处） */
 /* 深色模式：只换颜色变量，布局不动 */
 [data-theme="dark"]{
   --bg:#101218;
@@ -983,6 +959,9 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
   font-size:12.5px;line-height:1.55;word-break:break-word;
 }
 .sync-tip{margin:12px 18px 0;color:var(--muted);font-size:12px;line-height:1.65}
+.sync-recovery{border:1px solid rgba(179,38,30,.22)}
+.sync-recovery-actions{display:flex;flex-wrap:wrap;gap:8px;padding:12px 14px 14px}
+.sync-recovery-actions .btn-main{width:auto;flex:1 1 140px;min-height:38px;padding:0 12px;font-size:12.5px}
 /* 首页同步按钮：点一下立即刷新，文字和圆点一起显示结果 */
 .sync-btn{
   display:inline-flex;align-items:center;gap:5px;height:30px;flex:none;
@@ -1191,6 +1170,12 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
   padding:14px 16px;text-align:left;border-bottom:1px solid var(--line2);
 }
 .mine-row:last-child{border-bottom:0}
+/* OPT-06A：本地容量提示 */
+.storage-row.storage-warn{background:rgba(245,158,11,.08)}
+.storage-row.storage-warn .mine-main small{color:#b45309}
+.storage-row.storage-danger{background:rgba(255,107,94,.08)}
+.storage-row.storage-danger .mine-main b,
+.storage-row.storage-danger .mine-main small{color:var(--red)}
 .mine-ico{
   width:34px;height:34px;flex:none;border-radius:10px;
   display:grid;place-items:center;font-size:17px;background:var(--card2);
@@ -1351,6 +1336,10 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
    界面改版 · 山野手账（纸感印刷）
    米纸底色 + 朱砂红 + 墨线描边 / 错位投影
    版式：资产页「票根汇总 + 账本列表」，装备库「分类书目 + 目录卡片」
+   ---------------------------------------------------------
+   OPT-25：全站唯一的 :root。旧的蓝紫配色块已删除，统一保留这套值。
+   位置保持在原来这一处：dark 块里的 --ch* / --st-bar* 仍覆盖这里的同名变量，
+   和合并前的计算结果完全一致。
    ========================================================= */
 :root{
   --bg:#f7f1e3;
@@ -1375,6 +1364,11 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
   --st-bar-over:linear-gradient(90deg,#d98a75,#b3261e);
   --radius:12px;
   --serif:Georgia,"Times New Roman","Songti SC","STSong","SimSun",serif;
+  /* 原来只在旧 :root 里定义，合并时补上，否则安全区留白会丢 */
+  --safe-b:env(safe-area-inset-bottom,0px);
+  --safe-t:env(safe-area-inset-top,0px);
+  /* 金额/天数统一无衬线 + 等宽数字（原第三处 :root，已并入） */
+  --num:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
 }
 [data-theme="dark"]{
   --bg:#17130e;
@@ -1704,10 +1698,8 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
 /* =========================================================
    金额排版：统一无衬线 + 等宽数字
    去掉衬线数字高低不齐的问题，金额、天数、百分比共用一套数字
+   （字体变量 --num 已并入上方 :root）
    ========================================================= */
-:root{
-  --num:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-}
 [data-theme] .hs-v,
 [data-theme] .hs-k,
 [data-theme] .a-price,
@@ -2026,6 +2018,42 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
 
 /* 完成确认 */
 .confirm-sub{margin:14px 18px 0;font-size:12px;color:var(--sub);line-height:1.55}
+/* OPT-05：清理六类数量表 */
+.clean-table{
+  margin:12px 14px 0;background:var(--card);border:1px solid var(--line);
+  border-radius:12px;overflow:hidden;
+}
+.clean-row{
+  display:grid;grid-template-columns:58px 44px 1fr;gap:8px;
+  padding:11px 13px;border-bottom:1px solid var(--line2);
+  font-size:12px;line-height:1.5;align-items:start;
+}
+.clean-row:last-child{border-bottom:0}
+.clean-row.head{
+  background:var(--card2);border-bottom:1px solid var(--line);
+  font-size:10.5px;color:var(--muted);font-weight:700;
+}
+.clean-row b{font-size:12.5px;font-weight:700}
+.clean-row .num{text-align:right;color:var(--sub);font-variant-numeric:tabular-nums}
+.clean-row .num small{font-size:9.5px;color:var(--muted);font-weight:400;margin-left:1px}
+.clean-row .act{color:var(--sub)}
+.clean-row .act .soft{color:var(--blue);font-weight:600}
+.clean-row .act .hard{color:var(--red);font-weight:600}
+.clean-row .act .keep{color:var(--muted)}
+.clean-dock{display:flex;gap:8px}
+.clean-dock .btn-main{flex:1;min-width:0}
+/* OPT-07 导入预览 */
+.import-summary{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin:10px 0}
+.import-stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:9px 10px}
+.import-stat b{display:block;font-size:18px;line-height:1.1}
+.import-stat span{display:block;color:var(--sub);font-size:11px;margin-top:3px}
+.import-detail{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 2px}
+.import-chip{font-size:11px;color:var(--blue);background:rgba(68,95,255,.09);border-radius:999px;padding:4px 8px}
+.import-errors{margin-top:10px;max-height:210px;overflow:auto;border-top:1px solid var(--line);padding-top:8px}
+.import-err{font-size:12px;line-height:1.5;color:var(--red);padding:4px 0}
+.import-err small{display:block;color:var(--sub);font-size:11px}
+.import-banner{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(132px + var(--safe-b,0px));z-index:72;width:calc(100% - 32px);max-width:528px;box-sizing:border-box;padding:11px 13px;border-radius:13px;background:#7a2e2e;color:#fff;font-size:12.5px;line-height:1.5;box-shadow:0 8px 24px rgba(0,0,0,.3)}
+.import-banner b{display:block;margin-bottom:2px}
 .confirm-tools{display:flex;flex-wrap:wrap;gap:7px;padding:12px 16px 4px}
 .confirm-tool{
   font-size:11px;font-weight:600;padding:6px 10px;border-radius:8px;

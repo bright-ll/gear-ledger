@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>装备台账 · 山野手账</title>
-<link rel="stylesheet" href="styles.css?v=42">
+<link rel="stylesheet" href="styles.css?v=43">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
@@ -375,6 +375,51 @@
   </div>
 </div>
 
+<!-- ================= 清理重复与示例 ================= -->
+<div class="sheet" id="clean-sheet">
+  <div class="sheet-panel sheet-mid">
+    <div class="sheet-head">
+      <button class="icon-btn" data-close>‹</button>
+      <strong>清理重复与示例</strong>
+      <span style="width:44px"></span>
+    </div>
+    <div class="sheet-scroll">
+      <p class="confirm-sub" id="clean-summary"></p>
+      <p class="form-tip" id="clean-unit-note"></p>
+      <div class="clean-table" id="clean-table"></div>
+      <p class="form-tip" id="clean-note"></p>
+      <div style="height:8px"></div>
+    </div>
+    <div class="dock clean-dock">
+      <button class="btn-main ghost" id="btn-clean-cancel" data-close>取消</button>
+      <button class="btn-main" id="btn-clean-run">确认清理</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= OPT-07 导入预览 ================= -->
+<div class="sheet" id="import-sheet">
+  <div class="sheet-panel sheet-mid">
+    <div class="sheet-head">
+      <button class="icon-btn" data-close>‹</button>
+      <strong id="import-title">导入预览</strong>
+      <span style="width:44px"></span>
+    </div>
+    <div class="sheet-scroll">
+      <p class="confirm-sub" id="import-file"></p>
+      <div class="import-summary" id="import-summary"></div>
+      <div class="import-detail" id="import-detail"></div>
+      <p class="form-tip" id="import-note"></p>
+      <div class="import-errors" id="import-errors"></div>
+      <div style="height:8px"></div>
+    </div>
+    <div class="dock clean-dock">
+      <button class="btn-main ghost" id="btn-import-cancel" data-close>取消</button>
+      <button class="btn-main" id="btn-import-run">确认导入</button>
+    </div>
+  </div>
+</div>
+
 <!-- ================= 物品筛选 ================= -->
 <div class="sheet" id="afilter-sheet">
   <div class="sheet-panel sheet-mid">
@@ -568,11 +613,11 @@
       <span style="width:44px"></span>
     </div>
     <div class="sheet-scroll poster-scroll">
-      <p class="ps-sub">选好方案和样式，生成可分享的装备图</p>
+      <p class="ps-sub">把全部个人装备生成一张图，选好样式就能保存</p>
 
       <div class="ps-sec"><span>📦</span>装备方案</div>
       <div class="ps-plans" id="poster-plans"></div>
-      <p class="ps-tip">左右滑动看全部方案；选中后图片只包含这套装备。</p>
+      <p class="ps-tip">全部个人装备会排进同一张图，图片上标注总件数。</p>
 
       <div class="ps-sec"><span>🖼️</span>图片样式</div>
       <div class="ps-styles" id="poster-styles"></div>
@@ -583,7 +628,7 @@
 
       <div class="ps-sec"><span>🏷️</span>海报名称</div>
       <input class="ps-input" id="poster-title" maxlength="16" placeholder="个人装备清单">
-      <p class="ps-tip">显示在生成图片顶部；选择装备方案会自动带入名称，可再修改。</p>
+      <p class="ps-tip">显示在图片顶部，可以自己改。</p>
 
       <div class="ps-sec"><span>🎨</span>图片背景</div>
       <button class="ps-bg" id="poster-bg-pick">
@@ -854,7 +899,7 @@
     <div class="login-wrap">
       <div class="login-logo">🎒</div>
       <h2>登录</h2>
-      <p class="login-sub">数据同步到你的账号<br>换手机、换电脑都能看到同一份</p>
+      <p class="login-sub">连接后自动同步<br>换手机、换电脑都能看到同一份</p>
       <input id="login-email" type="email" placeholder="邮箱" autocomplete="username" inputmode="email">
       <input id="login-pwd" type="password" placeholder="密码" autocomplete="current-password">
       <button class="btn-main" id="login-btn">登录</button>
@@ -915,10 +960,10 @@
 <div class="toast" id="toast"></div>
 
 <script src="config.js?v=24"></script>
-<script src="cloud.js?v=25"></script>
+<script src="cloud.js?v=27"></script>
 <script src="icons.js?v=24"></script>
 <script src="icons3d.js?v=24"></script>
-<script src="app.js?v=53"></script>
+<script src="app.js?v=55"></script>
 <script>
 if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
   window.addEventListener('load', function () {

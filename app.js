@@ -8,14 +8,84 @@
   /* ---------- 常量 ---------- */
   var LS = 'gearLedger.v2';
   var DEMO_TIP_KEY = 'gearLedger.v2.demoTipClosed';
+  /* OPT-06A：4MB 设计目标与 80%/100% 提示阈值 */
+  var STORAGE_TARGET_BYTES = 4194304;
+  var STORAGE_WARN_BYTES = 3355444;
+  var STORAGE_TARGET_PHOTOS = 80;
+  var STORAGE_WARN_PHOTOS = 64;
+  var LS_STORAGE_WARN = 'gearLedger.storageWarn';
+  var storageWarnMemory = '';
   var FIRST_RUN_KEY = 'gearLedger.firstRunDone';
   var LS_CATS = 'gearLedger.cats';
   var LS_OUTDOOR_CATS = 'gearLedger.outdoorCats';
+  /* OPT-07：导入安全标记，属于同步安全元数据，不进入六类业务数据。 */
+  var LS_IMPORT_RECOVERY = 'gearLedger.importRecovery';
   var LS_STATS_SCOPE = 'gear-ledger-stats-scope';
   var LS_USAGE_SCOPE = 'gear-ledger-usage-scope';
   var LS_CUR = 'gearLedger.cur';
   var LS_THEME = 'gearLedger.theme';
+  /* OPT-06B：本地保存失败状态。savePending 用 sessionStorage，刷新后只提示一次；
+     不写入业务数据，不参与同步。 */
+  var LS_SAVE_PENDING = 'gearLedger.savePending';
+  var localSaveState = 'ok';
+  /* 同步已写远端但本地写失败时，记住“远端实际拥有的那份数据”；
+     本地恢复后按这份快照补交基线，不能把失败期间的新改动一起算进基线。 */
+  var pendingBaselineDB = null;
+  var pendingBaselineToken = null;
+  /* 同一轮提交的持久身份；补交必须与 dirty 中的 commitId/snapshotHash 完全一致。 */
+  var pendingBaselineCommitId = '';
+  var pendingBaselineSnapshotHash = '';
+  /* 快照不可安全补交（克隆失败/目标失效）时保持阻断，等显式失效/恢复清理。 */
+  var pendingBaselineUnavailable = false;
+  var pendingSaveNotice = (function () {
+    try { return sessionStorage.getItem(LS_SAVE_PENDING) === '1'; } catch (e) { return false; }
+  })();
+  /* OPT-02：冲突状态只存本机，不进入六类同步数据。 */
+  var LS_CONFLICTS = 'gear.sync.conflicts';
+  var conflictItems = loadConflictItems();
+  var lastConflictToastKey = conflictKeyOf(conflictItems);
   var DEFAULT_CATS = ['户外', '数码', '家电', '生活用品', '家具', '其他'];
+
+  /* ---------- OPT-07：导入/恢复安全状态 ---------- */
+  var importSyncHeld = false;
+  var importRecoveryUnsafe = false;
+  var importRecoveryMode = false;
+  var importRecoveryReason = '';
+  var priorLocalSaveState = 'ok';
+  var priorCloudBlocked = false;
+  var pendingImportPlan = null;
+
+  function readImportRecoveryAtBoot() {
+    var raw;
+    try { raw = localStorage.getItem(LS_IMPORT_RECOVERY); }
+    catch (e) { return { active: true, reason: 'read_error', state: '', raw: null }; }
+    if (raw == null) return { active: false, reason: '', state: '', raw: null };
+    try {
+      var o = JSON.parse(raw);
+      if (!o || typeof o !== 'object') {
+        return { active: true, reason: 'invalid', state: '', raw: raw };
+      }
+      var st = String(o.state || '');
+      if (st !== 'committing' && st !== 'partial' && st !== 'baseline') {
+        return { active: true, reason: 'invalid', state: st, raw: raw };
+      }
+      return { active: true, reason: 'marker', state: st, raw: raw };
+    } catch (e) {
+      return { active: true, reason: 'invalid', state: '', raw: raw };
+    }
+  }
+
+  var importBootState = readImportRecoveryAtBoot();
+  if (importBootState.active) {
+    importRecoveryMode = true;
+    importRecoveryUnsafe = true;
+    importSyncHeld = true;
+    importRecoveryReason = importBootState.reason;
+  }
+
+  function isImportSyncHeld() {
+    return importSyncHeld || importRecoveryUnsafe || importRecoveryMode;
+  }
   var CATS = loadCats();
   var CURS = ['¥', '$', '€', '£', '₩'];
   var CUR = (function () {
@@ -71,7 +141,9 @@
     } catch (e) { return DEFAULT_CATS.slice(); }
   }
   function saveCats() {
-    try { localStorage.setItem(LS_CATS, JSON.stringify(CATS)); } catch (e) {}
+    if (importRecoveryMode || importRecoveryUnsafe || importSyncHeld) return false;
+    try { localStorage.setItem(LS_CATS, JSON.stringify(CATS)); } catch (e) { return false; }
+    return true;
   }
   /* 分类的完整来源 = 分类列表 + 已有物品里出现过的分类。
      物品分类会跟着云端数据走，所以换设备后也能自动补齐。 */
@@ -105,7 +177,9 @@
     } catch (e) { return null; }
   }
   function saveOutdoorCats() {
-    try { localStorage.setItem(LS_OUTDOOR_CATS, JSON.stringify(OUTDOOR_CATS || {})); } catch (e) {}
+    if (importRecoveryMode || importRecoveryUnsafe || importSyncHeld) return false;
+    try { localStorage.setItem(LS_OUTDOOR_CATS, JSON.stringify(OUTDOOR_CATS || {})); } catch (e) { return false; }
+    return true;
   }
   /* 首次升级按历史数据推测：只有「整类物品都带装备资料」才算户外，
      避免数码里一个头灯把整类数码都算进来。 */
@@ -130,6 +204,11 @@
   }
   function isOutdoorItem(it) {
     if (!it || it.deleted) return false;
+    return isOutdoorItemIncludingDeleted(it);
+  }
+  /* 记录中心的历史 usage：资产已软删除时仍按资产原有户外归属显示 */
+  function isOutdoorItemIncludingDeleted(it) {
+    if (!it) return false;
     if (it.outdoor === true) return true;
     if (it.outdoor === false) return false;
     return isOutdoorCat(it.cat);
@@ -165,9 +244,9 @@
   }
 
   /* 统计某天及之后的使用次数，用于常用设备避免和按天折算重复 */
-  function usageCountSince(assetId, from) {
+  function usageCountSince(assetId, from, realOnly) {
     var n = 0;
-    usageRecordsOf(assetId).forEach(function (u) {
+    usageRecordsOf(assetId, realOnly).forEach(function (u) {
       if (!from || !u.date || u.date >= from) n += Number(u.count) || 1;
     });
     return n;
@@ -182,7 +261,7 @@
       it.trackPerUse = it.useMode !== 'none';
       changed = true;
     });
-    if (changed) saveAll();
+    if (changed) { invalidateSyncBaseline('migration'); saveAll(); }
   }
 
   /* 日常分类的物品默认按天折算，户外默认按行程，其余默认手动 */
@@ -257,6 +336,7 @@
   function uid() { return 'i' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 
   var usageCountCache = null;
+  var usageRealCountCache = null;
   var toastTimer;
   var toastAction = null;
   function toast(msg, opts) {
@@ -294,8 +374,175 @@
     var v = load(key, null);
     return Array.isArray(v) ? v : [];
   }
+  /* ---------- OPT-06B：本地保存失败反馈 ---------- */
+  function isQuotaError(e) {
+    if (!e) return false;
+    var name = String(e.name || '');
+    var msg = String(e.message || '');
+    return name === 'QuotaExceededError' ||
+      name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      /quota|storage full|空间/i.test(msg);
+  }
+
+  function rememberSavePending() {
+    try { sessionStorage.setItem(LS_SAVE_PENDING, '1'); } catch (e) {}
+  }
+
+  function clearSavePending() {
+    try { sessionStorage.removeItem(LS_SAVE_PENDING); } catch (e) {}
+  }
+
+  function showSaveBanner(kind) {
+    if (!document.body) return;
+    var el = $('#local-save-banner');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'local-save-banner';
+      el.setAttribute('role', 'status');
+      el.setAttribute('aria-live', 'polite');
+      el.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);' +
+        'bottom:calc(78px + var(--safe-b,0px));z-index:70;width:calc(100% - 32px);max-width:528px;' +
+        'box-sizing:border-box;display:none;align-items:center;gap:10px;padding:10px 12px;' +
+        'border-radius:12px;background:#7a2e2e;color:#fff;font-size:12.5px;line-height:1.45;' +
+        'box-shadow:0 8px 24px rgba(0,0,0,.28)';
+      el.innerHTML = '<span id="local-save-text" style="flex:1;min-width:0"></span>' +
+        '<button id="local-save-retry" type="button" style="flex:none;border:1px solid rgba(255,255,255,.55);' +
+        'color:#fff;background:transparent;border-radius:999px;padding:5px 10px;font-size:12px;font-weight:700">重试</button>';
+      document.body.appendChild(el);
+      $('#local-save-retry').addEventListener('click', function () {
+        if (saveAll()) toast('已保存到本机');
+      });
+    }
+    var text = $('#local-save-text');
+    if (text) {
+      text.textContent = kind === 'quota'
+        ? '本地未保存：空间不足。删掉几张照片后点“重试”；刷新会丢失本次修改。'
+        : '本地未保存：本地存储不可用。刷新会丢失本次修改。';
+    }
+    el.setAttribute('data-kind', kind);
+    el.style.display = 'flex';
+  }
+
+  function hideSaveBanner() {
+    var el = $('#local-save-banner');
+    if (el) el.style.display = 'none';
+  }
+
+  /* 保存失败时，调用方用它压掉“已添加/已更新”等成功提示，避免虚假成功。 */
+  function toastIfSaved(msg, opts) {
+    if (localSaveState === 'ok') toast(msg, opts);
+  }
+
+  /* OPT-02：数据迁移/导入等改变本地数据后，旧基线不能继续使用。 */
+  function invalidateSyncBaseline(reason) {
+    try {
+      if (!window.Cloud || !Cloud.invalidateBaseline) return 'skipped';
+      return Cloud.invalidateBaseline(reason || 'migration') ? 'ok' : 'failed';
+    } catch (e) { return 'failed'; }
+  }
+
+  /* OPT-06C：基线失效时只丢弃失败轮快照，不解除 blocked、不清 dirty、不调度同步。 */
+  function clearPendingBaselineSnapshot() {
+    pendingBaselineDB = null;
+    pendingBaselineToken = null;
+    pendingBaselineCommitId = '';
+    pendingBaselineSnapshotHash = '';
+    pendingBaselineUnavailable = false;
+  }
+
+  /* OPT-06C：本地保存安全门。失败时不再调度同步，并通知 Cloud 暂停。 */
+  function markLocalSaveFailure(e) {
+    var kind = isQuotaError(e) ? 'quota' : 'unavailable';
+    localSaveState = kind;
+    rememberSavePending();
+    showSaveBanner(kind);
+    toast(kind === 'quota'
+      ? '本地空间不够了，删掉几张照片再试'
+      : '本地存储不可用，刷新后会丢失');
+    try {
+      if (window.Cloud) {
+        if (Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(true);
+        if (Cloud.cancelScheduledSync) Cloud.cancelScheduledSync();
+      }
+    } catch (x) {}
+  }
+
+  function isLocalSaveBlocked() {
+    if (localSaveState !== 'ok') return true;
+    try { return !!(window.Cloud && Cloud.isLocalSaveBlocked && Cloud.isLocalSaveBlocked()); } catch (e) { return false; }
+  }
+
+  function markLocalWriteOk() {
+    localSaveState = 'ok';
+    clearSavePending();
+    hideSaveBanner();
+  }
+
+  function finishLocalSaveSuccess(opts) {
+    var preserve = !!(opts && opts.preserveExistingBlock);
+    if (!preserve) markLocalWriteOk();
+
+    /* 同步过程中本地写失败后的首次成功保存：按失败轮的远端快照补交基线，
+       避免旧 dirty 让后续同步 fail-closed，也避免把失败期间的新改动误记为已同步。 */
+    var baselineOk = true;
+    if (preserve) {
+      baselineOk = false;
+    } else if (importRecoveryUnsafe || importSyncHeld) {
+      /* 导入安全闸存在时不允许补交旧快照或解除阻断。 */
+      baselineOk = false;
+    } else {
+      if (pendingBaselineUnavailable) {
+        baselineOk = false;
+        toast('同步基线快照不可用，请导出备份后重新连接');
+        try { if (window.Cloud && Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(true); } catch (x) {}
+      }
+      if (!pendingBaselineUnavailable && pendingBaselineDB && window.Cloud && Cloud.commitBaseline) {
+        if (!pendingBaselineToken || !pendingBaselineCommitId || !pendingBaselineSnapshotHash) {
+          /* 没有创建时令牌/提交身份，绝不允许走无身份补交。 */
+          clearPendingBaselineSnapshot();
+          pendingBaselineUnavailable = true;
+          baselineOk = false;
+          toast('同步提交身份缺失，旧基线快照已丢弃，请重新连接');
+          try { if (window.Cloud && Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(true); } catch (x) {}
+        } else if (Cloud.isBaselineTokenCurrent &&
+            !Cloud.isBaselineTokenCurrent(pendingBaselineToken)) {
+          /* 目标已变化但没收到失效回调：旧快照直接丢弃，绝不提交给新目标。 */
+          clearPendingBaselineSnapshot();
+          pendingBaselineUnavailable = true;
+          baselineOk = false;
+          toast('同步目标已变化，旧基线快照已丢弃，请重新连接');
+          try { if (window.Cloud && Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(true); } catch (x) {}
+        } else {
+          baselineOk = !!Cloud.commitBaseline(pendingBaselineDB, pendingBaselineToken,
+            { requireToken: true, allowPending: true,
+              commitId: pendingBaselineCommitId, snapshotHash: pendingBaselineSnapshotHash });
+          if (baselineOk) {
+            pendingBaselineDB = null;
+            pendingBaselineToken = null;
+            pendingBaselineCommitId = '';
+            pendingBaselineSnapshotHash = '';
+            pendingBaselineUnavailable = false;
+          } else {
+            toast('冲突基线未能安全保存，请导出备份后重新连接');
+            try { if (window.Cloud && Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(true); } catch (x) {}
+          }
+        }
+      }
+    }
+    if (baselineOk && !preserve) {
+      try { if (window.Cloud && Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(false); } catch (x) {}
+      if (window.Cloud && Cloud.enabled() && Cloud.isReady()) {
+        Cloud.scheduleSync(DB);
+      }
+    }
+    try { storageAfterSave(); } catch (e) {}
+    return { localOk: true, syncOk: baselineOk };
+  }
+
   function saveAll() {
+    if (importRecoveryMode || importRecoveryUnsafe || importSyncHeld) return false;
     usageCountCache = null;
+    usageRealCountCache = null;
     try {
       localStorage.setItem(LS, JSON.stringify({
         items: DB.items,
@@ -306,12 +553,62 @@
         templates: DB.templates
       }));
     } catch (e) {
-      var quota = e && (e.name === 'QuotaExceededError' || /quota/i.test(String(e.message)));
-      toast(quota ? '本地空间不够了，删掉几张照片再试' : '本地存储不可用，刷新后会丢失');
+      markLocalSaveFailure(e);
+      return false;
     }
-    if (window.Cloud && Cloud.enabled() && Cloud.isReady()) {
-      Cloud.scheduleSync(DB);
-    }
+    finishLocalSaveSuccess();
+    return true;
+  }
+
+  /* ---------- OPT-07：导入同步安全闸 ---------- */
+  function applyImportSyncHold() {
+    if (!isImportSyncHeld()) return;
+    try {
+      if (window.Cloud && Cloud.setImportSyncBlocked) Cloud.setImportSyncBlocked(true);
+      if (window.Cloud && Cloud.cancelScheduledSync) Cloud.cancelScheduledSync();
+    } catch (e) {}
+    try { refreshConflictUi(); } catch (e) {}
+  }
+
+  function importRecoveryRaw() {
+    try { return localStorage.getItem(LS_IMPORT_RECOVERY); }
+    catch (e) { return undefined; }
+  }
+
+  function writeImportRecoveryMarker(state, keys) {
+    var o = { v: 1, state: state || 'committing', at: Date.now(), txId: 'tx' + Date.now().toString(36) };
+    if (keys) o.keys = keys;
+    var raw = JSON.stringify(o);
+    try {
+      localStorage.setItem(LS_IMPORT_RECOVERY, raw);
+      return localStorage.getItem(LS_IMPORT_RECOVERY) === raw;
+    } catch (e) { return false; }
+  }
+
+  function removeImportRecoveryMarker() {
+    try {
+      localStorage.removeItem(LS_IMPORT_RECOVERY);
+      return localStorage.getItem(LS_IMPORT_RECOVERY) == null;
+    } catch (e) { return false; }
+  }
+
+  function clearImportRecoveryUnsafe() {
+    if (!removeImportRecoveryMarker()) return false;
+    importRecoveryUnsafe = false;
+    importSyncHeld = false;
+    importRecoveryMode = false;
+    try {
+      if (window.Cloud && Cloud.setImportSyncBlocked) Cloud.setImportSyncBlocked(false);
+    } catch (e) {}
+    return true;
+  }
+
+  function restoreImportRecoveryRaw(raw) {
+    try {
+      if (raw == null) return removeImportRecoveryMarker();
+      localStorage.setItem(LS_IMPORT_RECOVERY, raw);
+      return localStorage.getItem(LS_IMPORT_RECOVERY) === raw;
+    } catch (e) { return false; }
   }
 
   /* ---------- 示例数据 ---------- */
@@ -431,14 +728,14 @@
 
   var hasLocal = !!load('items', null);
   var DB = {
-    items: hasLocal ? load('items', null) : markDemo(seedItems()),
-    gear: load('gear', null) || markDemo(seedGear()),
+    items: hasLocal ? load('items', null) : (importRecoveryMode ? [] : markDemo(seedItems())),
+    gear: load('gear', null) || (importRecoveryMode ? [] : markDemo(seedGear())),
     trips: loadArr('trips'),
     tripGear: loadArr('tripGear'),
     usage: loadArr('usage'),
     templates: loadArr('templates')
   };
-  if (!hasLocal) {
+  if (!hasLocal && !importRecoveryMode) {
     // 示例数据打上标记：永远不会被同步到云端
     saveAll();
   }
@@ -514,7 +811,7 @@
     try { localStorage.setItem(LS_TPL_SEED, '1'); } catch (e) {}
     return added;
   }
-  if (ensureTemplates()) saveAll();
+  if (!importRecoveryMode && ensureTemplates()) { invalidateSyncBaseline('migration'); saveAll(); }
 
   /* ---------- 旧数据迁移：baseCount / useLog → 使用记录 ---------- */
   function normalizeUsageRecord(u) {
@@ -531,23 +828,24 @@
     u.deleted = !!u.deleted;
     return u;
   }
-  function ensureUsageData() {
+  function ensureUsageData(db, opts) {
+    db = db || DB;
     var changed = false;
     var now = Date.now();
-    if (!Array.isArray(DB.items)) DB.items = [];
-    if (!Array.isArray(DB.gear)) DB.gear = [];
-    if (!Array.isArray(DB.trips)) DB.trips = [];
-    if (!Array.isArray(DB.tripGear)) DB.tripGear = [];
-    if (!Array.isArray(DB.usage)) DB.usage = [];
-    if (!Array.isArray(DB.templates)) DB.templates = [];
+    if (!Array.isArray(db.items)) db.items = [];
+    if (!Array.isArray(db.gear)) db.gear = [];
+    if (!Array.isArray(db.trips)) db.trips = [];
+    if (!Array.isArray(db.tripGear)) db.tripGear = [];
+    if (!Array.isArray(db.usage)) db.usage = [];
+    if (!Array.isArray(db.templates)) db.templates = [];
     var byId = {};
-    DB.usage = (DB.usage || []).map(function (u) {
+    db.usage = (db.usage || []).map(function (u) {
       var n = normalizeUsageRecord(u);
       if (n) byId[n.id] = n;
       return n;
     }).filter(Boolean);
 
-    DB.items.forEach(function (it) {
+    db.items.forEach(function (it) {
       if (!Array.isArray(it.useLog)) it.useLog = [];
       var base = Number(it.baseCount) || 0;
       if (base > 0) {
@@ -559,7 +857,7 @@
             source: '手动补录', notes: '升级前累计使用', demo: !!it.demo,
             updatedAt: now, deleted: false
           });
-          DB.usage.push(rec); byId[baseId] = rec;
+          db.usage.push(rec); byId[baseId] = rec;
         }
         it.baseCount = 0;
         it.updatedAt = now;
@@ -575,7 +873,7 @@
             tripId: null, date: d, count: 1, source: '手动补录',
             notes: '旧版使用记录', demo: !!it.demo, updatedAt: now, deleted: false
           });
-          DB.usage.push(rec2); byId[lid] = rec2;
+          db.usage.push(rec2); byId[lid] = rec2;
           changed = true;
         }
       });
@@ -586,7 +884,7 @@
       }
     });
 
-    (DB.tripGear || []).forEach(function (g) {
+    (db.tripGear || []).forEach(function (g) {
       if (!g.id) g.id = uid();
       g.tripId = g.tripId || '';
       g.assetId = g.assetId || '';
@@ -600,7 +898,7 @@
       g.updatedAt = Number(g.updatedAt) || now;
       g.deleted = !!g.deleted;
     });
-    (DB.trips || []).forEach(function (t) {
+    (db.trips || []).forEach(function (t) {
       if (!t.id) t.id = uid();
       t.name = t.name || '未命名行程';
       t.startDate = t.startDate || todayStr();
@@ -618,7 +916,7 @@
 
     // 约束兜底：同一行程同一资产只保留一条；同一资产同一行程只保留一条使用记录
     var tgSeen = {};
-    (DB.tripGear || []).forEach(function (g) {
+    (db.tripGear || []).forEach(function (g) {
       if (g.deleted || !g.tripId || !g.assetId) return;
       var key = g.tripId + '|' + g.assetId;
       var old = tgSeen[key];
@@ -631,7 +929,7 @@
       changed = true;
     });
     var usageSeen = {};
-    (DB.usage || []).forEach(function (u) {
+    (db.usage || []).forEach(function (u) {
       if (u.deleted || !u.tripId || !u.assetId) return;
       var key = u.assetId + '|' + u.tripId;
       var old = usageSeen[key];
@@ -643,7 +941,7 @@
       }
       changed = true;
     });
-    (DB.templates || []).forEach(function (t) {
+    (db.templates || []).forEach(function (t) {
       if (!t.id) t.id = uid();
       t.name = t.name || '未命名模板';
       t.tripType = TRIP_TYPES.indexOf(t.tripType) >= 0 ? t.tripType : '轻装一日';
@@ -663,13 +961,19 @@
       t.deleted = !!t.deleted;
     });
     usageCountCache = null;
-    if (changed) saveAll();
+    usageRealCountCache = null;
+    if (changed && !(opts && opts.noSave)) {
+      invalidateSyncBaseline('migration');
+      saveAll();
+    }
+    return changed;
   }
-  ensureUsageData();
+
+  if (!importRecoveryMode) ensureUsageData();
 
   // 老数据里的「设置有效期」之前没生效，一次性给有年限的记录打开，
   // 避免升级后这些物品突然不再提示超期
-  (function migrateExpiry() {
+  if (!importRecoveryMode) (function migrateExpiry() {
     var FLAG = 'gearLedger.v2.expiryFixed';
     try {
       if (localStorage.getItem(FLAG)) return;
@@ -679,7 +983,7 @@
       if (!x.hasExpiry && Number(x.lifeValue) > 0) { x.hasExpiry = true; changed = true; }
     });
     try { localStorage.setItem(FLAG, '1'); } catch (e) {}
-    if (changed) saveAll();
+    if (changed) { invalidateSyncBaseline('migration'); saveAll(); }
   })();
 
   /* ---------- 装备分类归一 ---------- */
@@ -728,29 +1032,33 @@
     return changed;
   }
 
-  if (normalizeGearData(DB.gear, DB.items)) saveAll();
+  if (!importRecoveryMode && normalizeGearData(DB.gear, DB.items)) { invalidateSyncBaseline('migration'); saveAll(); }
 
   /* 旧数据补齐 tags：已关联装备的从装备库带过来，其他给空数组 */
-  var tagsMigrated = false;
-  DB.items.forEach(function (it) {
-    if (!it.tags) {
-      var linkedGear = it.catalogId
-        ? DB.gear.find(function (g) { return g.id === it.catalogId && !g.deleted; })
-        : null;
-      it.tags = linkedGear && linkedGear.tags ? linkedGear.tags.slice() : [];
-      tagsMigrated = true;
-    }
-  });
-  if (tagsMigrated) saveAll();
+  if (!importRecoveryMode) {
+    var tagsMigrated = false;
+    DB.items.forEach(function (it) {
+      if (!it.tags) {
+        var linkedGear = it.catalogId
+          ? DB.gear.find(function (g) { return g.id === it.catalogId && !g.deleted; })
+          : null;
+        it.tags = linkedGear && linkedGear.tags ? linkedGear.tags.slice() : [];
+        tagsMigrated = true;
+      }
+    });
+    if (tagsMigrated) { invalidateSyncBaseline('migration'); saveAll(); }
+  }
 
   /* 老数据 / 云端同步回来的记录可能没有 order：按当前默认顺序补一个显式位。
      用 x.5 插在相邻整数之间，不挤动已有顺序；下次拖动时再统一重编号。 */
-  var orderFilled = fillMissingOrder('asset');
-  if (fillMissingOrder('gear')) orderFilled = true;
-  if (orderFilled) saveAll();
-  syncCatsFromItems();
-  ensureOutdoorCats();
-  ensureUseModes();
+  if (!importRecoveryMode) {
+    var orderFilled = fillMissingOrder('asset');
+    if (fillMissingOrder('gear')) orderFilled = true;
+    if (orderFilled) { invalidateSyncBaseline('migration'); saveAll(); }
+    syncCatsFromItems();
+    ensureOutdoorCats();
+    ensureUseModes();
+  }
 
   var state = {
     tab: 'assets',
@@ -993,20 +1301,36 @@
   }
 
   /* 使用记录：成本与闲置率统计的唯一数据源 */
-  function usageRecordsOf(assetId) {
+  function usageIsDemoIn(u, items) {
+    if (!u) return true;
+    if (u.demo) return true;
+    var owner = u.assetId
+      ? (items || []).find(function (x) { return x && x.id === u.assetId; })
+      : null;
+    return !!(owner && owner.demo);
+  }
+  function usageIsDemo(u) {
+    return usageIsDemoIn(u, DB.items);
+  }
+  function usageRecordsOf(assetId, realOnly) {
     return (DB.usage || []).filter(function (u) {
-      return u && !u.deleted && u.assetId === assetId;
+      return u && !u.deleted && u.assetId === assetId &&
+        (!realOnly || !usageIsDemo(u));
     });
   }
-  function usageTotal(assetId) {
-    if (!usageCountCache) {
-      usageCountCache = {};
+  function usageTotal(assetId, realOnly) {
+    var cache = realOnly ? usageRealCountCache : usageCountCache;
+    if (!cache) {
+      cache = {};
       (DB.usage || []).forEach(function (u) {
         if (!u || u.deleted || !u.assetId) return;
-        usageCountCache[u.assetId] = (usageCountCache[u.assetId] || 0) + (Number(u.count) || 1);
+        if (realOnly && usageIsDemo(u)) return;
+        cache[u.assetId] = (cache[u.assetId] || 0) + (Number(u.count) || 1);
       });
+      if (realOnly) usageRealCountCache = cache;
+      else usageCountCache = cache;
     }
-    return usageCountCache[assetId] || 0;
+    return cache[assetId] || 0;
   }
   function lastUsageDate(assetId) {
     var last = '';
@@ -1022,7 +1346,7 @@
   }
   function num(v) { var n = Number(v); return isFinite(n) ? n : 0; }
 
-  function calc(it) {
+  function calc(it, realOnly) {
     var price = Number(it.price) || 0;
     var qty = Number(it.qty) || 1;
     var total = price * qty + (Number(it.extra) || 0);
@@ -1034,11 +1358,11 @@
     var net = it.subtractResale ? Math.max(total - (Number(it.resale) || 0), 0) : total;
     var daily = days > 0 ? net / days : null;
     var mode = useModeOf(it);
-    var rowUsed = usageTotal(it.id);
+    var rowUsed = usageTotal(it.id, realOnly);
     if (mode === 'daily') {
       var from = it.dailyFrom || it.purchaseDate;
       /* 按天折算的区间内不再重复算明细记录 */
-      if (from) rowUsed = Math.max(0, rowUsed - usageCountSince(it.id, from));
+      if (from) rowUsed = Math.max(0, rowUsed - usageCountSince(it.id, from, realOnly));
       rowUsed += dailyUseDays(it);
     }
     var used = (Number(it.baseCount) || 0) + rowUsed;
@@ -1725,7 +2049,7 @@
       renderAssets();
       renderGear();
       openDetail(it.id);
-      toast('已关联装备库里的同名装备');
+      toastIfSaved('已关联装备库里的同名装备');
       return;
     }
 
@@ -1863,7 +2187,19 @@
     openSheet('#editor-sheet');
   }
 
-  /* 资产 → 装备库：只写共享字段，资产独有的入手价/日期/备注不污染资料卡 */
+  /* Q-35：以旧记录为基底，只覆盖表单拥有的字段。
+     程序字段、未知字段和 demo 不从表单写入；trackPerUse 由 useMode 派生。 */
+  function cloneRecord(src) {
+    var out = {};
+    if (!src) return out;
+    for (var k in src) {
+      if (Object.prototype.hasOwnProperty.call(src, k)) out[k] = src[k];
+    }
+    return out;
+  }
+
+  /* 资产 → 装备库：只写共享字段，资产独有的入手价/日期/备注不污染资料卡。
+     Q-35：程序字段（id/order/deleted/demo/perf）、未知字段不在这里改动。 */
   function syncGearFromItem(item) {
     if (!item.catalogId) return;
     var g = DB.gear.find(function (x) { return x.id === item.catalogId && !x.deleted; });
@@ -1879,7 +2215,8 @@
     g.updatedAt = Date.now();
   }
 
-  /* 装备库 → 资产：只写共享字段，不动资产的入手价和成本参数 */
+  /* 装备库 → 资产：只写共享字段，不动资产的入手价和成本参数。
+     Q-35：id/catalogId/order/baseCount/useLog/deleted/demo 等程序字段与未知字段不在这里改动。 */
   function syncItemFromGear(gear) {
     var it = ownedItem(gear.id);
     if (!it) return;
@@ -1909,6 +2246,9 @@
     var prevItem = state.editingId
       ? DB.items.find(function (x) { return x.id === state.editingId; })
       : null;
+    var sourceGear = (!prevItem && state.editingCatalogId)
+      ? DB.gear.find(function (x) { return x.id === state.editingCatalogId && !x.deleted; })
+      : null;
 
     var useMode = el.useMode ? el.useMode.value : 'none';
     if (useMode !== 'daily' && useMode !== 'trip' && useMode !== 'manual') useMode = 'none';
@@ -1920,40 +2260,44 @@
     }
     if (useMode === 'daily' && el.status.value === '已退役' && !dailyTo) dailyTo = todayStr();
 
-    var item = {
-      id: state.editingId || uid(),
-      name: el.name.value.trim(),
-      cat: el.cat.value,
-      gearCat: el.gearCat ? el.gearCat.value : '',
-      outdoor: el.outdoor ? (el.outdoor.value === '1' ? true : (el.outdoor.value === '0' ? false : null)) : null,
-      weight: Number(el.weight.value) || 0,
-      officialPrice: Number(el.officialPrice.value) || 0,
-      icon: state.formIcon,
-      iconImg: state.formIconImg || null,
-      photo: state.formPhoto || null,
-      purchaseDate: el.purchaseDate.value,
-      price: Number(el.price.value) || 0,
-      qty: Number(el.qty.value) || 1,
-      extra: Number(el.extra.value) || 0,
-      lifeValue: Number(el.lifeValue.value) || 0,
-      lifeUnit: el.lifeUnit.value,
-      hasExpiry: el.hasExpiry.checked,
-      status: el.status.value,
-      subtractResale: el.subtractResale.checked,
-      resale: Number(el.resale.value) || 0,
-      useMode: useMode,
-      dailyFrom: dailyFrom,
-      dailyTo: dailyTo,
-      trackPerUse: useMode !== 'none',
-      baseCount: el.baseCount ? (Number(el.baseCount.value) || 0) : (prevItem ? (Number(prevItem.baseCount) || 0) : 0),
-      catalogId: state.editingCatalogId || null,
-      useLog: prevItem ? (prevItem.useLog || []) : [],
-      tags: parseTags(el.tags.value),
-      notes: el.notes.value.trim(),
-      order: prevItem ? prevItem.order : nextTopOrder(DB.items),
-      updatedAt: Date.now(),
-      deleted: false
-    };
+    /* Q-35：以旧记录为基底，只覆盖表单拥有的字段。
+       id/catalogId/order/updatedAt/deleted/demo/baseCount/useLog 等程序字段不从表单写入；
+       未知字段随基底保留；trackPerUse 由 useMode 派生。 */
+    var item = prevItem ? cloneRecord(prevItem) : {};
+    item.id = prevItem ? prevItem.id : (state.editingId || uid());
+    item.name = el.name.value.trim();
+    item.cat = el.cat.value;
+    item.gearCat = el.gearCat ? el.gearCat.value : '';
+    item.outdoor = el.outdoor ? (el.outdoor.value === '1' ? true : (el.outdoor.value === '0' ? false : null)) : null;
+    item.weight = Number(el.weight.value) || 0;
+    item.officialPrice = Number(el.officialPrice.value) || 0;
+    item.icon = state.formIcon;
+    item.iconImg = state.formIconImg || null;
+    item.photo = state.formPhoto || null;
+    item.purchaseDate = el.purchaseDate.value;
+    item.price = Number(el.price.value) || 0;
+    item.qty = Number(el.qty.value) || 1;
+    item.extra = Number(el.extra.value) || 0;
+    item.lifeValue = Number(el.lifeValue.value) || 0;
+    item.lifeUnit = el.lifeUnit.value;
+    item.hasExpiry = el.hasExpiry.checked;
+    item.status = el.status.value;
+    item.subtractResale = el.subtractResale.checked;
+    item.resale = Number(el.resale.value) || 0;
+    item.useMode = useMode;
+    item.dailyFrom = dailyFrom;
+    item.dailyTo = dailyTo;
+    item.tags = parseTags(el.tags.value);
+    item.notes = el.notes.value.trim();
+
+    item.trackPerUse = useMode !== 'none';
+    item.demo = prevItem ? !!prevItem.demo : !!(sourceGear && sourceGear.demo);
+    item.deleted = prevItem ? !!prevItem.deleted : false;
+    item.baseCount = prevItem ? (Number(prevItem.baseCount) || 0) : 0;
+    item.useLog = prevItem ? (prevItem.useLog || []) : [];
+    item.catalogId = prevItem ? prevItem.catalogId : (state.editingCatalogId || null);
+    item.order = prevItem ? prevItem.order : nextTopOrder(DB.items);
+    item.updatedAt = Date.now();
 
     var idx = DB.items.findIndex(function (x) { return x.id === item.id; });
     var isNew = idx < 0;
@@ -1969,8 +2313,8 @@
     renderAssets();
     renderGear();
     var modeHint = ' · ' + (USE_MODE_LABEL[useMode] || USE_MODE_LABEL.none);
-    if (isNew && item.catalogId) toast('已加入资产' + modeHint);
-    else toast((idx >= 0 ? '已更新' : '已添加') + modeHint);
+    if (isNew && item.catalogId) toastIfSaved('已加入资产' + modeHint);
+    else toastIfSaved((idx >= 0 ? '已更新' : '已添加') + modeHint);
   }
 
   /* =========================================================
@@ -2718,46 +3062,50 @@
     var prevGear = state.editingGearId
       ? DB.gear.find(function (x) { return x.id === state.editingGearId; })
       : null;
+    var fromItemId = $('#geditor-form').getAttribute('data-from-item') || '';
+    var fromItem = fromItemId
+      ? (DB.items.find(function (x) { return x.id === fromItemId && !x.deleted; }) || null)
+      : null;
 
-    var gear = {
-      id: state.editingGearId || newGearId(),
-      name: name,
-      brand: el.brand.value.trim(),
-      cat: el.cat.value,
-      type: el.type.value.trim(),
-      refPrice: Number(el.refPrice.value) || 0,
-      weight: Number(el.weight.value) || 0,
-      icon: state.gearFormIcon,
-      iconImg: state.gearFormIconImg || null,
-      photo: state.gearFormPhoto || null,
-      fav: el.fav.checked,
-      tags: parseTags(el.tags.value),
-      specs: parseSpecs(el.specs.value),
-      perf: [],
-      order: prevGear ? prevGear.order : nextTopOrder(DB.gear),
-      updatedAt: Date.now(),
-      deleted: false
-    };
+    /* Q-35：以旧记录为基底，只覆盖表单拥有的字段。
+       id/order/updatedAt/deleted/demo/perf 等程序字段不从表单写入；
+       未知字段随基底保留。 */
+    var gear = prevGear ? cloneRecord(prevGear) : {};
+    gear.id = prevGear ? prevGear.id : (state.editingGearId || newGearId());
+    gear.name = name;
+    gear.brand = el.brand.value.trim();
+    gear.cat = el.cat.value;
+    gear.type = el.type.value.trim();
+    gear.refPrice = Number(el.refPrice.value) || 0;
+    gear.weight = Number(el.weight.value) || 0;
+    gear.icon = state.gearFormIcon;
+    gear.iconImg = state.gearFormIconImg || null;
+    gear.photo = state.gearFormPhoto || null;
+    gear.fav = el.fav.checked;
+    gear.tags = parseTags(el.tags.value);
+    gear.specs = parseSpecs(el.specs.value);
+
+    gear.perf = prevGear ? (prevGear.perf || []) : [];
+    gear.demo = prevGear ? !!prevGear.demo : !!(fromItem && fromItem.demo);
+    gear.deleted = prevGear ? !!prevGear.deleted : false;
+    gear.order = prevGear ? prevGear.order : nextTopOrder(DB.gear);
+    gear.updatedAt = Date.now();
 
     var idx = DB.gear.findIndex(function (x) { return x.id === gear.id; });
     var isNew = idx < 0;
     if (!isNew) {
-      gear.perf = DB.gear[idx].perf || [];
       DB.gear[idx] = gear;
     } else {
       DB.gear.unshift(gear);
     }
 
     /* 从资产「加入装备库」：确认后才把这条资产和装备关联起来 */
-    var fromItemId = $('#geditor-form').getAttribute('data-from-item') || '';
     var linkedItem = null;
-    if (isNew && fromItemId) {
-      linkedItem = DB.items.find(function (x) { return x.id === fromItemId && !x.deleted; }) || null;
-      if (linkedItem) {
-        linkedItem.catalogId = gear.id;
-        if (!linkedItem.gearCat) linkedItem.gearCat = gear.cat;
-        linkedItem.updatedAt = Date.now();
-      }
+    if (isNew && fromItem) {
+      linkedItem = fromItem;
+      linkedItem.catalogId = gear.id;
+      if (!linkedItem.gearCat) linkedItem.gearCat = gear.cat;
+      linkedItem.updatedAt = Date.now();
     }
     // 已加入资产的装备：共享字段同步回资产
     syncItemFromGear(gear);
@@ -2768,7 +3116,7 @@
     if (linkedItem && $('#detail-sheet') && $('#detail-sheet').classList.contains('open')) {
       openDetail(linkedItem.id);
     }
-    toast(!isNew ? '装备已更新' : (linkedItem ? '已加入装备库' : '装备已添加'));
+    toastIfSaved(!isNew ? '装备已更新' : (linkedItem ? '已加入装备库' : '装备已添加'));
   }
 
   function gearRefs(gearId) {
@@ -2795,8 +3143,8 @@
     closeSheet('#gsheet');
     renderGear();
     renderAssets();
-    if (refs.length) toast('已删除资料卡，' + refs.length + ' 件资产已解绑');
-    else toast('已删除装备资料');
+    if (refs.length) toastIfSaved('已删除资料卡，' + refs.length + ' 件资产已解绑');
+    else toastIfSaved('已删除装备资料');
   }
 
   function deleteGear() {
@@ -2825,7 +3173,7 @@
     closeSheet('#detail-sheet');
     renderAssets();
     renderGear();
-    toast('已移出资产，资料卡保留');
+    toastIfSaved('已移出资产，资料卡保留');
   }
 
   /* =========================================================
@@ -2865,7 +3213,7 @@
     var scope = state.statsScope === 'all' ? 'all' : 'outdoor';
     /* 示例数据不参与任何分析统计，避免污染真实账目 */
     var all = DB.items.filter(function (x) { return !x.deleted && !x.demo; })
-      .map(function (it) { return { it: it, c: calc(it) }; });
+      .map(function (it) { return { it: it, c: calc(it, true) }; });
     var scoped = scope === 'outdoor'
       ? all.filter(function (x) { return isOutdoorItem(x.it); })
       : all;
@@ -3426,9 +3774,99 @@
     '</button>';
   }
 
+  /* ---------- OPT-06A：本地容量提示 ---------- */
+  function storagePhotoCount() {
+    var n = 0;
+    (DB.items || []).forEach(function (x) { if (x && x.photo) n++; });
+    (DB.gear || []).forEach(function (x) { if (x && x.photo) n++; });
+    return n;
+  }
+
+  function storageInfo() {
+    var photos = storagePhotoCount();
+    var bytes;
+    try {
+      var raw = localStorage.getItem(LS);
+      /* 键不存在按空数据计算；只有读取抛异常才算不可用 */
+      bytes = raw == null ? 0 : raw.length * 2;
+    } catch (e) {
+      return { available: false, bytes: 0, photos: photos, level: 0 };
+    }
+    var level = 0;
+    if (bytes >= STORAGE_TARGET_BYTES || photos >= STORAGE_TARGET_PHOTOS) level = 100;
+    else if (bytes >= STORAGE_WARN_BYTES || photos >= STORAGE_WARN_PHOTOS) level = 80;
+    return { available: true, bytes: bytes, photos: photos, level: level };
+  }
+
+  function storageMBText(bytes) {
+    return (Math.round(bytes / 104857.6) / 10).toFixed(1);
+  }
+
+  function storagePercent(info) {
+    if (!info || !info.available) return null;
+    return Math.round(Math.max(info.bytes / STORAGE_TARGET_BYTES,
+      info.photos / STORAGE_TARGET_PHOTOS) * 100);
+  }
+
+  function storageUsageText(info) {
+    if (!info || !info.available) return '无法读取本地占用';
+    var base = '已用 ' + storageMBText(info.bytes) + ' MB / 4 MB · 照片 ' +
+      info.photos + ' / 80';
+    if (info.level === 100) {
+      return base + '；已达设计容量，继续添加照片可能保存失败，请删除照片或先导出备份';
+    }
+    if (info.level === 80) {
+      return base + '；建议删除不用的照片（只提示，不影响继续保存）';
+    }
+    return base;
+  }
+
+  function storageWarnMark() {
+    try { return sessionStorage.getItem(LS_STORAGE_WARN) || ''; }
+    catch (e) { return storageWarnMemory; }
+  }
+
+  function setStorageWarnMark(v) {
+    storageWarnMemory = v || '';
+    try {
+      if (v) sessionStorage.setItem(LS_STORAGE_WARN, String(v));
+      else sessionStorage.removeItem(LS_STORAGE_WARN);
+    } catch (e) {}
+  }
+
+  function storageWarn(info) {
+    /* 真实保存失败时只保留 OPT-06B 的失败提示，容量提示不替代它 */
+    if (isLocalSaveBlocked()) return;
+    info = info || storageInfo();
+    if (!info.available) return;
+    var level = info.level;
+    var mark = storageWarnMark();
+    if (level < 80) {
+      if (mark) setStorageWarnMark('');
+      return;
+    }
+    if (String(level) === mark) return;
+    setStorageWarnMark(String(level));
+    if (level >= 100) {
+      toast('本地空间已达设计容量；继续添加照片可能保存失败，请删除照片或先导出备份（只提示）');
+    } else {
+      toast('本地空间已用约 ' + storagePercent(info) + '%，建议删除不用的照片（只提示，不影响继续保存）');
+    }
+  }
+
+  function storageAfterSave() {
+    /* 延迟到调用方的成功 Toast 之后，避免容量提示被覆盖；不改变 saveAll 语义 */
+    setTimeout(function () {
+      try { storageWarn(); } catch (e) {}
+    }, 0);
+  }
+
   function renderMine() {
     var body = $('#mine-body');
     if (!body) return;
+    var storage = storageInfo();
+    var storageCls = storage.level >= 100 ? ' storage-danger' : (storage.level >= 80 ? ' storage-warn' : '');
+    var storagePct = storagePercent(storage);
 
     var curOpts = [
       { v: '¥', t: '¥ 人民币' }, { v: '$', t: '$ 美元' }, { v: '€', t: '€ 欧元' },
@@ -3448,6 +3886,14 @@
       '<div class="mine-card">' +
         mineRow('📁', '分类管理', '自定义物品分类，可以增删改', 'id="mine-cats"',
           '<span class="mine-val">' + allCats().length + ' 个</span><span class="mine-chev">›</span>') +
+      '</div>' +
+      '<div class="mine-title">本地存储</div>' +
+      '<div class="mine-card">' +
+        '<div class="mine-row storage-row' + storageCls + '" id="mine-storage" role="status">' +
+          '<span class="mine-ico">💾</span>' +
+          '<span class="mine-main"><b>本地存储</b><small>' + esc(storageUsageText(storage)) + '</small></span>' +
+          '<span class="mine-val">' + (storagePct == null ? '—' : storagePct + '%') + '</span>' +
+        '</div>' +
       '</div>' +
       '<div class="mine-title">数据导出</div>' +
       '<div class="mine-card">' +
@@ -3470,7 +3916,8 @@
       '<div class="mine-card">' +
         mineRow('🎨', '生成装备图片', '做一张可以发出去的装备海报', 'data-mine="poster"') +
       '</div>' +
-      '<div class="mine-foot">装备台账 · 数据只存在你的设备里</div>';
+      '<div class="mine-foot">' + esc(syncFootText()) + '</div>';
+    storageWarn(storage);
   }
 
   /* ---------- 分类管理 ---------- */
@@ -3559,7 +4006,7 @@
     if (state.cat === name) state.cat = next;
     saveAll();
     refreshAfterCats();
-    toast('已改名');
+    toastIfSaved('已改名');
   }
 
   function deleteCat(name) {
@@ -3589,7 +4036,7 @@
     if (state.cat === name) state.cat = '全部分类';
     saveAll();
     refreshAfterCats();
-    toast('已删除「' + name + '」');
+    toastIfSaved('已删除「' + name + '」');
   }
 
   /* ---------- 生成装备图片 ---------- */
@@ -4216,7 +4663,151 @@
     return out;
   }
 
+  /* OPT-02：Cloud.sync 已经按基线做了三方判定，不能再按 updatedAt 二次覆盖；
+     这里只把同步结果覆盖到同 id，保留本地独有记录（示例数据等）。 */
+  function adoptMerged(localList, mergedList) {
+    var map = {}, out = [];
+    (localList || []).forEach(function (x) { if (x && x.id) map[x.id] = x; });
+    (mergedList || []).forEach(function (r) { if (r && r.id) map[r.id] = r; });
+    for (var k in map) if (Object.prototype.hasOwnProperty.call(map, k)) out.push(map[k]);
+    return out;
+  }
+
+  /* ---------- OPT-02：冲突状态（本地专用） ---------- */
+  function conflictKeyOf(list) {
+    return (list || []).map(function (x) { return x.c + ':' + x.id; }).sort().join('|');
+  }
+
+  function loadConflictItems() {
+    try {
+      var raw = localStorage.getItem(LS_CONFLICTS);
+      if (!raw) return [];
+      var o = JSON.parse(raw);
+      if (!o || o.v !== 1 || !Array.isArray(o.items)) return [];
+      return o.items.filter(function (x) {
+        return x && x.c && x.id;
+      }).map(function (x) {
+        return { c: String(x.c), id: String(x.id), name: String(x.name || x.id) };
+      });
+    } catch (e) { return []; }
+  }
+
+  function saveConflictItems(list) {
+    conflictItems = list || [];
+    try {
+      if (conflictItems.length) {
+        localStorage.setItem(LS_CONFLICTS, JSON.stringify({
+          v: 1, at: Date.now(), items: conflictItems
+        }));
+      } else {
+        localStorage.removeItem(LS_CONFLICTS);
+      }
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function clearConflictItems() {
+    conflictItems = [];
+    lastConflictToastKey = '';
+    var ok = saveConflictItems([]);
+    refreshConflictUi();
+    return ok;
+  }
+
+  function conflictCount() {
+    return (conflictItems || []).length;
+  }
+
+  function applySyncConflicts(list, manual) {
+    var seen = {};
+    var clean = [];
+    (list || []).forEach(function (x) {
+      if (!x || !x.c || !x.id) return;
+      var k = x.c + ':' + x.id;
+      if (seen[k]) return;
+      seen[k] = true;
+      clean.push({ c: String(x.c), id: String(x.id), name: String(x.name || x.id) });
+    });
+    var key = conflictKeyOf(clean);
+    var changed = key !== lastConflictToastKey;
+    var saved = saveConflictItems(clean);
+    lastConflictToastKey = key;
+    refreshConflictUi();
+    if (!saved && (manual || changed)) {
+      toast(clean.length
+        ? '冲突提示未能保存，刷新页面后可能丢失，请先处理或导出备份。'
+        : '冲突状态未能清除，刷新页面后可能显示旧冲突。');
+    } else if (saved && clean.length && (manual || changed)) {
+      toast('发现 ' + clean.length + ' 条同步冲突：已保留本地，未写回远端');
+    }
+  }
+
+  function renderCloudStatus(s) {
+    var dot = $('#sync-dot'), syncText = $('#sync-text'), syncBtn = $('#btn-sync');
+    if (!dot || !syncText) return;
+    if (isImportSyncHeld() && !isLocalSaveBlocked()) {
+      dot.className = 'sync-dot error';
+      dot.title = '导入事务/恢复中，同步已暂停';
+      syncText.textContent = '同步暂停';
+      syncText.classList.add('error');
+      if (syncBtn) {
+        syncBtn.title = '导入事务/恢复中，同步已暂停';
+        syncBtn.classList.remove('syncing');
+      }
+      return;
+    }
+    var n = conflictCount();
+    var cls = 'sync-dot';
+    var label = '待同步';
+    var title = '待同步';
+    if (s === 'ok') {
+      cls += ' ok';
+      label = '已同步';
+      title = '已同步 · ' + fmtSyncTime(getLastSync());
+      setLastSync();
+    } else if (s === 'syncing') {
+      cls += ' syncing';
+      label = '同步中';
+      title = '正在同步…';
+    } else if (s === 'blocked') {
+      cls += ' error';
+      label = '同步暂停';
+      title = '本地保存失败，同步已暂停';
+    } else if (s === 'error') {
+      cls += ' error';
+      label = '同步失败';
+      title = '同步失败：' + ((window.Cloud && Cloud.lastError) ? Cloud.lastError() : '');
+    } else {
+      label = cloudConnected ? '待同步' : '未连接';
+      title = cloudConnected ? '待同步' : '未连接云同步';
+    }
+    if (n > 0 && s !== 'syncing' && s !== 'blocked') {
+      cls += ' error';
+      label = '冲突 ' + n;
+      title = '有 ' + n + ' 条同步冲突，点开查看';
+    }
+    dot.className = cls;
+    dot.title = title;
+    syncText.textContent = label;
+    syncText.classList.toggle('error', s === 'error' || s === 'blocked' || n > 0);
+    if (syncBtn) {
+      syncBtn.title = title;
+      syncBtn.classList.toggle('syncing', s === 'syncing');
+    }
+  }
+
+  function refreshConflictUi() {
+    if (window.Cloud && Cloud.status) renderCloudStatus(Cloud.status());
+    refreshMineFoot();
+    var sheet = $('#sync-sheet');
+    if (sheet && sheet.classList.contains('open')) renderSyncSheet();
+  }
+
   function doSync(manual) {
+    if (isImportSyncHeld()) {
+      if (manual) toast('导入事务/恢复中，同步已暂停');
+      return;
+    }
     if (!window.Cloud || !Cloud.enabled() || !Cloud.isReady()) {
       if (manual) toast('未配置云端');
       return;
@@ -4225,60 +4816,258 @@
       if (manual) toast('还没连接云同步，点右上角 ⚙ 连接');
       return;
     }
+    if (isLocalSaveBlocked()) {
+      if (manual) toast('本地保存失败，同步已暂停');
+      return;
+    }
     if (Cloud.status() === 'syncing') {
       if (manual) toast('正在同步，完成后会显示「已同步」');
       return;
     }
     if (manual) toast('正在同步…');
-    Cloud.sync(DB).then(function (merged) {
+    var syncFn = Cloud.syncManaged || Cloud.sync;
+    syncFn(DB).then(function (merged) {
       if (!merged) {
-        if (manual) toast(Cloud.status() === 'syncing' ? '正在同步，请稍候' : '同步失败');
+        if (!manual) return;
+        if (Cloud.status() === 'syncing') { toast('正在同步，请稍候'); return; }
+        if (Cloud.status() === 'blocked') { toast('本地保存失败，同步已暂停'); return; }
+        var why = Cloud.lastError ? Cloud.lastError() : '';
+        toast(why ? '同步已停止：' + why : '同步失败');
         return;
       }
+      var info = Cloud.lastSyncInfo ? Cloud.lastSyncInfo() : null;
+      var conflicts = info && info.conflicts ? info.conflicts : [];
       // 云端只有真实记录；合并时本地示例继续留在本机展示、不上传
-      DB.items = mergeById(DB.items, merged.items);
-      DB.gear = mergeById(DB.gear, merged.gear);
-      DB.trips = mergeById(DB.trips, merged.trips);
-      DB.tripGear = mergeById(DB.tripGear, merged.tripGear);
-      DB.usage = mergeById(DB.usage, merged.usage);
-      DB.templates = mergeById(DB.templates, merged.templates);
-      ensureUsageData();
+      // OPT-02：Cloud.sync 已经按基线决定胜负，不能再按 updatedAt 二次覆盖
+      DB.items = adoptMerged(DB.items, merged.items);
+      DB.gear = adoptMerged(DB.gear, merged.gear);
+      DB.trips = adoptMerged(DB.trips, merged.trips);
+      DB.tripGear = adoptMerged(DB.tripGear, merged.tripGear);
+      DB.usage = adoptMerged(DB.usage, merged.usage);
+      DB.templates = adoptMerged(DB.templates, merged.templates);
+      /* E-02-44：迁移只改本地，不得让旧基线失效；本轮基线必须用 PATCH 前快照。 */
+      ensureUsageData(DB, { noSave: true });
+      var localSaved = true;
+      var localErr = null;
       try {
         localStorage.setItem(LS, JSON.stringify({
           items: DB.items, gear: DB.gear, trips: DB.trips,
           tripGear: DB.tripGear, usage: DB.usage, templates: DB.templates
         }));
-      } catch (e) {}
+      } catch (e) {
+        localSaved = false;
+        localErr = e;
+        /* 远端可能已写入；记住这一轮远端实际数据，等本地恢复后再补交基线。
+           不能直接用当前 DB 补交，否则失败期间新增/删除会被误认为已同步。 */
+        if (info && Cloud.commitBaseline) {
+          try {
+            pendingBaselineDB = info.baselineSnapshot ?
+              JSON.parse(JSON.stringify(info.baselineSnapshot)) : null;
+            pendingBaselineToken = Cloud.baselineToken ? Cloud.baselineToken() : null;
+            pendingBaselineCommitId = info.commitId || '';
+            pendingBaselineSnapshotHash = info.snapshotHash || '';
+            pendingBaselineUnavailable = !pendingBaselineToken || !pendingBaselineDB ||
+              !pendingBaselineCommitId || !pendingBaselineSnapshotHash;
+          } catch (x) {
+            /* 不能退回 merged 引用：它可能被后续内存修改。保持阻断，等显式恢复。 */
+            pendingBaselineDB = null;
+            pendingBaselineToken = null;
+            pendingBaselineCommitId = '';
+            pendingBaselineSnapshotHash = '';
+            pendingBaselineUnavailable = true;
+          }
+        }
+      }
+      /* 基线只在远端写成功 + 本地写成功后提交；提交的是 PATCH 前快照，不是迁移后 DB。 */
+      var baselineOk = true;
+      if (info) {
+        baselineOk = false;
+        if (localSaved && Cloud.commitBaseline) {
+          baselineOk = !!Cloud.commitBaseline(
+            info.baselineSnapshot,
+            Cloud.baselineToken ? Cloud.baselineToken() : null,
+            { allowPending: true,
+              commitId: info.commitId || '',
+              snapshotHash: info.snapshotHash || '' }
+          );
+        }
+      }
+      if (info) applySyncConflicts(conflicts, localSaved ? manual : false);
+      if (localSaved) {
+        localSaveState = 'ok';
+        clearSavePending();
+        hideSaveBanner();
+        try { if (window.Cloud && Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(false); } catch (x) {}
+      }
       usageCountCache = null;
+      usageRealCountCache = null;
       renderAssets(); renderGear(); renderTrips(); renderStats();
-      if (manual) toast('同步完成');
+      if (!localSaved) {
+        markLocalSaveFailure(localErr);
+      } else if (info && !baselineOk) {
+        toast('冲突基线未能安全保存，请导出备份后重新连接');
+      } else if (manual && !(info && conflicts.length)) {
+        toast('同步完成');
+      }
     });
   }
 
   function providerName() {
     var p = (window.Cloud && Cloud.provider) ? Cloud.provider() : '';
-    if (p === 'gist') return 'GitHub Gist（私有）';
+    if (p === 'gist') return 'GitHub Gist（secret，拿到链接可读）';
     if (p === 'cloudbase') return '腾讯云开发';
     return '未配置';
   }
+
+  /* 「我的」页底部：跟着真实同步状态走，不再固定写“只存在你的设备里”。
+     只描述数据在哪、同步到哪一步，不宣称加密。 */
+  function syncFootText() {
+    var p = (window.Cloud && Cloud.provider) ? Cloud.provider() : '';
+    var name = p === 'gist' ? 'GitHub Gist' : (p === 'cloudbase' ? '腾讯云开发' : '');
+    var usable = !!(window.Cloud && Cloud.enabled && Cloud.enabled());
+    var cc = conflictCount();
+    if (!p || !usable) return '装备台账 · 未配置同步，数据只存在本机';
+    if (isLocalSaveBlocked()) return '装备台账 · 本地保存失败，同步已暂停';
+    if (isImportSyncHeld()) return '装备台账 · 导入事务/恢复中，同步已暂停';
+    if (cc > 0) return '装备台账 · 有 ' + cc + ' 条同步冲突待处理';
+    if (!cloudConnected) return '装备台账 · 未连接同步，数据只存在本机';
+    var st = (window.Cloud && Cloud.status) ? Cloud.status() : 'off';
+    if (st === 'syncing') return '装备台账 · 正在同步到 ' + name + '…';
+    if (st === 'ok') return '装备台账 · 已同步到 ' + name;
+    if (st === 'error') return '装备台账 · 同步失败，数据仍在本机';
+    return '装备台账 · 已连接 ' + name + '，等待同步';
+  }
+
+  /* 只改底部这一行，避免状态变化时整页重绘（下拉框会被打断） */
+  function refreshMineFoot() {
+    var foot = document.querySelector('.mine-foot');
+    if (!foot) return;
+    var txt = syncFootText();
+    if (foot.textContent !== txt) foot.textContent = txt;
+  }
+
+  function recoveryCardHtml() {
+    if (!window.Cloud || !Cloud.baselineInfo) return '';
+    var ri = Cloud.recoveryInfo ? Cloud.recoveryInfo() : null;
+    var bi = null;
+    try { bi = Cloud.baselineInfo(); } catch (e) { return ''; }
+    var acts = [];
+    if (ri && ri.status === 'valid') {
+      acts.push({ a: 'resume', t: '继续上次恢复' });
+      acts.push({ a: 'discard-unfinished', t: '放弃未完成同步' });
+    } else if (ri && (ri.status === 'legacy' || ri.status === 'invalid')) {
+      acts.push({ a: 'discard-invalid', t: '重建恢复状态并清理' });
+    } else if (bi && bi.unsafe) {
+      if (bi.reason === 'gen_conflict') acts.push({ a: 'discard-invalid', t: '清理同代冲突' });
+      else if (bi.reason === 'pending_invalid') {
+        acts.push({ a: 'preserve-normal', t: '保留有效基线' });
+        acts.push({ a: 'discard-invalid', t: '丢弃无效待收敛基线' });
+      } else if (String(bi.reason).indexOf('normal_invalid') === 0) {
+        acts.push({ a: 'reset-broken', t: '重置损坏基线' });
+      } else if (bi.reason === 'dirty' || bi.reason === 'dirty_bad' ||
+                 String(bi.reason).indexOf('commit_') === 0 ||
+                 String(bi.reason).indexOf('snapshot_') === 0) {
+        acts.push({ a: 'discard-unfinished', t: '放弃未完成同步' });
+        acts.push({ a: 'reset-valid', t: '只重置比较基线' });
+      } else if (bi.needsAction === 'target-change' || bi.reason === 'target_source_changed' ||
+                 bi.reason === 'normal_gist_mismatch' || bi.reason === 'pending_gist_mismatch') {
+        acts.push({ a: 'target-change', t: '确认切换到当前 Gist' });
+      } else if (bi.reason === 'invalid_marker' || bi.reason === 'baseInvalid') {
+        acts.push({ a: 'reset-broken', t: '重置损坏基线' });
+      }
+    }
+    if (!acts.length) return '';
+    return '<div class="sync-card sync-recovery">' +
+      '<div class="sync-row"><span>同步保护恢复</span><b class="bad">需要处理</b></div>' +
+      '<p class="sync-tip">同步保护状态不完整或被中断。请先导出备份，再选择下面的恢复方式。' +
+      '这些操作只改本机同步保护标记，不会删除台账记录。</p>' +
+      '<div class="sync-recovery-actions">' +
+      acts.map(function (x) {
+        return '<button type="button" class="btn-main ghost" data-recovery="' + x.a + '">' + x.t + '</button>';
+      }).join('') +
+      '</div></div>';
+  }
+
+  function runRecoveryAction(act) {
+    if (!window.Cloud) return;
+    var tips = {
+      'resume': '继续上次未完成的恢复？不会删除台账记录。',
+      'discard-unfinished': '放弃未完成同步并清理保护标记？下次会按首次同步处理，可能覆盖远端，请先导出备份。',
+      'discard-invalid': '丢弃无效的同步保护基线？不会删除台账记录，但下次同步可能按首次同步处理。',
+      'preserve-normal': '保留当前有效基线，只删除无效的待收敛记录？',
+      'reset-broken': '重置损坏的同步基线？下次同步会按首次同步处理，请先导出备份。',
+      'reset-valid': '只清除当前比较基线？下次同步会重新建立基线。',
+      'target-change': '确认切换到当前 Gist 并清理旧目标的保护基线？请先导出备份。'
+    };
+    if (!window.confirm(tips[act] || '继续恢复同步保护状态？')) return;
+    var ok = false;
+    if (act === 'resume') ok = Cloud.recoverBaseline('backup-exported');
+    else if (act === 'discard-unfinished') ok = Cloud.discardUnfinishedSync(
+      'backup-exported-and-abandon-unfinished-sync', { backupAcknowledged: true });
+    else if (act === 'discard-invalid') ok = Cloud.discardInvalidPendingBase(
+      'backup-exported-and-accept-lost-baseline', { backupAcknowledged: true });
+    else if (act === 'preserve-normal') ok = Cloud.discardInvalidPendingPreserveNormal(
+      'backup-exported-and-remove-invalid-pending');
+    else if (act === 'reset-broken') ok = Cloud.resetBrokenBaseline(
+      'backup-exported-and-reset-broken-baseline');
+    else if (act === 'reset-valid') ok = Cloud.resetValidBaseline(
+      'backup-exported-and-reset-valid-baseline', { backupAcknowledged: true });
+    else if (act === 'target-change') ok = Cloud.resolveTargetChange(
+      'backup-exported-and-accept-target-change');
+    if (ok) {
+      toast('同步保护状态已恢复，正在重新同步');
+      clearPendingBaselineSnapshot();
+      if (Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(false);
+      setTimeout(function () { doSync(false); }, 50);
+    } else {
+      toast('恢复没有完成：' + ((Cloud.lastError && Cloud.lastError()) || '状态仍不安全'));
+    }
+    renderSyncSheet();
+    refreshMineFoot();
+  }
+
   function renderSyncSheet() {
     var body = $('#sync-body');
     if (!body) return;
     var st = window.Cloud ? Cloud.status() : 'off';
     var err = (window.Cloud && Cloud.lastError) ? Cloud.lastError() : '';
     var last = getLastSync();
-    var stateTxt = st === 'syncing' ? '正在同步…'
-      : (st === 'ok' ? '已同步'
+    var isGist = !!(window.Cloud && Cloud.provider && Cloud.provider() === 'gist');
+    var cc = conflictCount();
+    var stateTxt = isImportSyncHeld() && !isLocalSaveBlocked() ? '导入事务/恢复中，同步暂停'
+      : (st === 'blocked' ? '本地保存失败，同步已暂停'
+      : (st === 'syncing' ? '正在同步…'
+      : (st === 'ok' ? (cc > 0 ? '已同步（有 ' + cc + ' 条冲突）' : '已同步')
       : (st === 'error' ? '上次同步失败'
-      : (cloudConnected ? '等待同步' : '未连接')));
+      : (cloudConnected ? '等待同步' : '未连接')))));
+    var names = (conflictItems || []).slice(0, 8).map(function (x) {
+      return x.name || x.id;
+    }).join('、');
+    var conflictHtml = cc > 0
+      ? '<div class="sync-card">' +
+          '<div class="sync-row"><span>并发冲突</span><b class="bad">' + cc + ' 条</b></div>' +
+          '<p class="sync-tip">这些记录本地和远端都改过，已保留本地版本，未写回远端。请先导出备份，再决定保留哪边。</p>' +
+          (names ? '<p class="sync-tip">' + esc(names) + (cc > 8 ? ' 等' : '') + '</p>' : '') +
+        '</div>'
+      : '';
     body.innerHTML =
       '<div class="sync-card">' +
-        '<div class="sync-row"><span>当前状态</span><b class="' + (st === 'error' ? 'bad' : '') + '">' + stateTxt + '</b></div>' +
+        '<div class="sync-row"><span>当前状态</span><b class="' + (st === 'error' || st === 'blocked' || cc > 0 ? 'bad' : '') + '">' + stateTxt + '</b></div>' +
         '<div class="sync-row"><span>上次成功</span><b>' + (last ? fmtSyncTime(last) : '还没有成功同步过') + '</b></div>' +
         '<div class="sync-row"><span>同步方式</span><b>' + providerName() + '</b></div>' +
       '</div>' +
-      (st === 'error' && err ? '<p class="sync-err">' + esc(err) + '</p>' : '') +
-      '<p class="sync-tip">数据只存在你自己的账号里。换设备后先登录，会自动把两边的记录合并。</p>';
+      conflictHtml +
+      recoveryCardHtml() +
+      ((st === 'error' || st === 'blocked') && err ? '<p class="sync-err">' + esc(err) + '</p>' : '') +
+      '<p class="sync-tip">' + (isGist
+        ? '数据存在你自己的 GitHub Gist（secret：拿到链接可读，不能写）。Token 只存本机；断开同步只清除本机 Token，不会删除远端 Gist。当前不做端到端加密。'
+        : '数据只存在你自己的账号里。换设备后先登录，会自动把两边的记录合并。') + '</p>';
+    var rbtns = body.querySelectorAll('[data-recovery]');
+    for (var i = 0; i < rbtns.length; i++) {
+      rbtns[i].addEventListener('click', function () {
+        runRecoveryAction(this.getAttribute('data-recovery'));
+      });
+    }
   }
 
   function setupCloud() {
@@ -4288,43 +5077,29 @@
       if (syncBtn) syncBtn.classList.add('hidden');
       return;
     }
-    var dot = $('#sync-dot');
     var tokenMode = Cloud.isTokenMode();
 
+    /* 冲突检测只覆盖 Gist；切到 CloudBase/纯本地时不显示遗留的 Gist 冲突。 */
+    if (Cloud.provider && Cloud.provider() !== 'gist') clearConflictItems();
+
+    if (isImportSyncHeld()) applyImportSyncHold();
+
     Cloud.onStatus(function (s) {
-      var cls = 'sync-dot';
-      var label = '待同步';
-      var title = '待同步';
-      if (s === 'ok') {
-        cls += ' ok';
-        label = '已同步';
-        title = '已同步 · ' + fmtSyncTime(getLastSync());
-        setLastSync();
-      } else if (s === 'syncing') {
-        cls += ' syncing';
-        label = '同步中';
-        title = '正在同步…';
-      } else if (s === 'error') {
-        cls += ' error';
-        label = '同步失败';
-        title = '同步失败：' + Cloud.lastError();
-      } else {
-        label = cloudConnected ? '待同步' : '未连接';
-        title = cloudConnected ? '待同步' : '未连接云同步';
-      }
-      dot.className = cls;
-      dot.title = title;
-      if (syncText) {
-        syncText.textContent = label;
-        syncText.classList.toggle('error', s === 'error');
-      }
-      if (syncBtn) {
-        syncBtn.title = title;
-        syncBtn.classList.toggle('syncing', s === 'syncing');
-      }
+      renderCloudStatus(s);
       var syncSheet = $('#sync-sheet');
       if (syncSheet && syncSheet.classList.contains('open')) renderSyncSheet();
+      refreshMineFoot();
     });
+
+    /* P1：定时补传/同步中补传都必须回到 app 层，完整走 adopt/冲突/基线。 */
+    if (Cloud.onSyncRequest) {
+      Cloud.onSyncRequest(function () { doSync(false); });
+    }
+    /* logout / Gist ID / provider / invalidate / recover 等基线失效时，
+       只丢弃失败轮快照；blocked、dirty 与同步状态保持原样。 */
+    if (Cloud.onBaselineInvalidated) {
+      Cloud.onBaselineInvalidated(clearPendingBaselineSnapshot);
+    }
 
     // Gist 模式：把登录框改造成 Token 输入框
     if (tokenMode) {
@@ -4339,19 +5114,28 @@
       var h2 = $('.login-wrap h2');
       if (h2) h2.textContent = '连接云同步';
       var sub = $('.login-sub');
-      if (sub) sub.innerHTML = '数据存进你自己的私有 Gist<br>换手机、换电脑都能看到同一份';
+      if (sub) sub.innerHTML = '数据存进你自己的 GitHub Gist（secret，拿到链接可读）<br>Token 只存本机；当前不做端到端加密';
       var tip = $('.login-tip');
-      if (tip) tip.innerHTML = '获取方式：GitHub → Settings → Developer settings<br>→ Personal access tokens (classic) → 勾选 gist';
+      if (tip) tip.innerHTML = '获取方式：GitHub → Settings → Developer settings<br>→ Personal access tokens (classic) → 只勾选 gist 权限（最小权限）';
       if ($('#login-skip')) $('#login-skip').textContent = '先离线使用，连接后自动同步';
     }
 
     Cloud.boot().then(function (res) {
+      // 后端没配置好（例如 CloudBase 没填 env）：隐藏入口，不弹登录框
+      if (res && res.enabled === false) {
+        cloudConnected = false;
+        if (syncBtn) syncBtn.classList.add('hidden');
+        refreshMineFoot();
+        return;
+      }
       cloudConnected = !!res.loggedIn;
+      refreshMineFoot();
       if (!res.loggedIn) {
         // Token 模式不弹窗打扰，等用户主动去 ⚙ 里连接
         if (!tokenMode) openSheet('#login-sheet');
         return;
       }
+      if (isImportSyncHeld()) { applyImportSyncHold(); return; }
       doSync(false);
     });
 
@@ -4376,7 +5160,7 @@
     var head = ['名称', '分类', '购买日期', '价格', '数量', '附加', '单位', '数量单位', '状态', '已用次数', '备注'];
     var rows = DB.items.filter(function (it) { return !it.deleted && !it.demo; }).map(function (it) {
       return [it.name, it.cat, it.purchaseDate, it.price, it.qty, it.extra || 0,
-              it.lifeValue || 0, it.lifeUnit, it.status, calc(it).used, it.notes || ''];
+              it.lifeValue || 0, it.lifeUnit, it.status, calc(it, true).used, it.notes || ''];
     });
     var csv = '\ufeff' + [head].concat(rows).map(function (r) { return r.map(csvEscape).join(','); }).join('\n');
     var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
@@ -4392,89 +5176,637 @@
     return [String(name).trim(), date || '', Number(price) || 0, Number(qty) || 1].join('|');
   }
 
-  function importCSV(file) {
-    var reader = new FileReader();
-    reader.onload = function () {
-      var text = String(reader.result || '').replace(/^\ufeff/, '');
-      var rows = parseCSV(text).filter(function (r) {
-        return r.length && String(r[0] == null ? '' : r[0]).trim();
-      });
-      if (rows.length < 2) { toast('文件为空'); return; }
-
-      // 同名 + 同日期 + 同价格 + 同数量视为重复，避免重复导入翻倍
-      var seen = {};
-      DB.items.forEach(function (it) {
-        if (!it.deleted) seen[itemKey(it.name, it.purchaseDate, it.price, it.qty)] = true;
-      });
-
-      var n = 0, skip = 0;
-      for (var i = 1; i < rows.length; i++) {
-        var cols = rows[i];
-        var name = String(cols[0] || '').trim();
-        if (!name) continue;
-        var date = cols[2] || todayStr();
-        var price = Number(cols[3]) || 0;
-        var qty = Number(cols[4]) || 1;
-        var key = itemKey(name, date, price, qty);
-        if (seen[key]) { skip++; continue; }
-        seen[key] = true;
-
-        // CSV 里的自定义分类自动补进来，不要都塞到「其他」
-        var cName = String(cols[1] || '').trim() || '其他';
-        if (CATS.indexOf(cName) < 0) { CATS.push(cName); saveCats(); }
-
-        DB.items.unshift({
-          id: uid(),
-          name: name,
-          cat: cName,
-          purchaseDate: date,
-          price: price,
-          qty: qty,
-          extra: Number(cols[5]) || 0,
-          lifeValue: Number(cols[6]) || 0,
-          lifeUnit: ['年', '月', '天'].indexOf(cols[7]) >= 0 ? cols[7] : '年',
-          hasExpiry: (Number(cols[6]) || 0) > 0,
-          status: ['服役中', '预备役', '已退役'].indexOf(cols[8]) >= 0 ? cols[8] : '服役中',
-          subtractResale: false, resale: 0,
-          useMode: (Number(cols[9]) || 0) > 0 ? (isOutdoorCat(cName) ? 'trip' : 'manual') : 'none',
-          trackPerUse: (Number(cols[9]) || 0) > 0,
-          baseCount: Number(cols[9]) || 0,
-          useLog: [],
-          notes: cols[10] || '',
-          icon: '📦',
-          order: nextTopOrder(DB.items)
-        });
-        n++;
-      }
-      ensureUsageData();
-      saveAll();
-      renderAssets(); renderGear(); renderTrips(); renderStats();
-      toast('已导入 ' + n + ' 条' + (skip ? '，跳过重复 ' + skip + ' 条' : ''));
-    };
-    reader.readAsText(file);
+  function importTextDate(v) {
+    var s = String(v == null ? '' : v).trim();
+    if (!s) return { ok: true, value: todayStr(), empty: true };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return { ok: false, value: '', reason: '日期格式应为 YYYY-MM-DD' };
+    var d = parseDate(s);
+    if (!d || d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) !== s) {
+      return { ok: false, value: '', reason: '日期不是有效日历日' };
+    }
+    return { ok: true, value: s, empty: false };
   }
 
-  // 整段解析，支持引号里带换行和逗号
-  function parseCSV(text) {
-    var rows = [], row = [], cur = '', q = false;
+  function importTextNumber(v, kind) {
+    var s = String(v == null ? '' : v).trim();
+    if (!s) return { ok: true, value: kind === 'qty' ? 1 : 0, empty: true };
+    var intOnly = kind === 'qty' || kind === 'used';
+    var re = intOnly ? /^\d+$/ : /^-?\d+(\.\d+)?$/;
+    if (!re.test(s)) return { ok: false, value: 0, reason: intOnly ? '必须是整数' : '必须是数字' };
+    var n = Number(s);
+    if (!isFinite(n)) return { ok: false, value: 0, reason: '必须是有效数字' };
+    if (kind === 'qty' && n <= 0) return { ok: false, value: 0, reason: '数量必须大于 0' };
+    if (kind === 'used' && n < 0) return { ok: false, value: 0, reason: '已用次数不能为负数' };
+    if ((kind === 'price' || kind === 'extra' || kind === 'life') && n < 0) {
+      return { ok: false, value: 0, reason: '不能为负数' };
+    }
+    return { ok: true, value: n, empty: false };
+  }
+
+  function importJsonNumber(v, kind) {
+    if (v == null || v === '') return { ok: true, value: kind === 'qty' ? 1 : 0, empty: true };
+    if (typeof v === 'number') {
+      if (!isFinite(v)) return { ok: false, value: 0, reason: '必须是有效数字' };
+      if ((kind === 'qty' || kind === 'used') && Math.floor(v) !== v) return { ok: false, value: 0, reason: '必须是整数' };
+      if (kind === 'qty' && v <= 0) return { ok: false, value: 0, reason: '数量必须大于 0' };
+      if (kind === 'used' && v < 0) return { ok: false, value: 0, reason: '已用次数不能为负数' };
+      if ((kind === 'price' || kind === 'extra' || kind === 'life') && v < 0) {
+        return { ok: false, value: 0, reason: '不能为负数' };
+      }
+      return { ok: true, value: v, empty: false };
+    }
+    return importTextNumber(v, kind);
+  }
+
+  function importCloneDB(db) {
+    return JSON.parse(JSON.stringify({
+      items: (db && db.items) || [],
+      gear: (db && db.gear) || [],
+      trips: (db && db.trips) || [],
+      tripGear: (db && db.tripGear) || [],
+      usage: (db && db.usage) || [],
+      templates: (db && db.templates) || []
+    }));
+  }
+
+  function importRawSafe(key) {
+    try { return { ok: true, raw: localStorage.getItem(key) }; }
+    catch (e) { return { ok: false, raw: null }; }
+  }
+
+  function importMemorySignature() {
+    return JSON.stringify({ db: DB, cats: CATS, outdoor: OUTDOOR_CATS || null });
+  }
+
+  function importOutdoorMap(items, cats) {
+    if (OUTDOOR_CATS) {
+      var out = {};
+      Object.keys(OUTDOOR_CATS).forEach(function (k) { out[k] = !!OUTDOOR_CATS[k]; });
+      return out;
+    }
+    var map = {}, total = {}, evidence = {};
+    (items || []).forEach(function (it) {
+      if (!it || it.deleted || !it.cat) return;
+      total[it.cat] = (total[it.cat] || 0) + 1;
+      if (it.gearCat || it.catalogId) evidence[it.cat] = (evidence[it.cat] || 0) + 1;
+    });
+    (cats || []).forEach(function (c) {
+      map[c] = (c === '户外') || (total[c] > 0 && evidence[c] === total[c]);
+    });
+    return map;
+  }
+
+  function importNewCats(items, baseCats) {
+    var out = [];
+    (items || []).forEach(function (it) {
+      if (!it || it.deleted) return;
+      var c = String(it.cat || '').trim();
+      if (!c || c === '全部分类') return;
+      if (baseCats.indexOf(c) < 0 && out.indexOf(c) < 0) out.push(c);
+    });
+    return out;
+  }
+
+  function importGuardNow() {
+    var db = importRawSafe(LS), cats = importRawSafe(LS_CATS), outdoor = importRawSafe(LS_OUTDOOR_CATS);
+    if (!db.ok || !cats.ok || !outdoor.ok) return null;
+    var mem;
+    try { mem = importMemorySignature(); } catch (e) { return null; }
+    return { dbRaw: db.raw, catsRaw: cats.raw, outdoorRaw: outdoor.raw, memSig: mem };
+  }
+
+  function importGuardMatches(guard) {
+    if (!guard) return false;
+    var now = importGuardNow();
+    if (!now) return false;
+    return now.dbRaw === guard.dbRaw && now.catsRaw === guard.catsRaw &&
+      now.outdoorRaw === guard.outdoorRaw && now.memSig === guard.memSig;
+  }
+
+  function readImportText(file, onload) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      try { onload(String(reader.result || '')); }
+      catch (e) { toast('导入失败，文件内容无法解析'); }
+    };
+    reader.onerror = function () { toast('文件读取失败，请重试'); };
+    reader.onabort = function () { toast('已取消读取'); };
+    try { reader.readAsText(file); }
+    catch (e) { toast('文件读取失败，请重试'); }
+  }
+
+  function importPreviewNote(plan) {
+    if (plan.kind === 'json') {
+      var t = '导入备份会和当前数据合并，同一条记录以更新时间新的为准；这不是完整恢复，备份里没有的本机记录会保留。';
+      if (plan.demoText) t += '\n' + plan.demoText;
+      return t;
+    }
+    return '导入会按“名称 + 日期 + 价格 + 数量”跳过重复；异常行不会写入。';
+  }
+
+  function renderImportPreview(plan) {
+    var isJson = plan.kind === 'json';
+    $('#import-title').textContent = isJson ? '导入 JSON 备份' : '导入 CSV';
+    $('#import-file').textContent = '文件：' + plan.sourceName;
+    var stats = [];
+    if (isJson) {
+      stats.push(['资产', plan.counts.items, '条']);
+      stats.push(['装备', plan.counts.gear, '件']);
+      stats.push(['行程', plan.counts.trips, '个']);
+      stats.push(['行程装备', plan.counts.tripGear, '条']);
+      stats.push(['使用记录', plan.counts.usage, '条']);
+      stats.push(['模板', plan.counts.templates, '个']);
+    } else {
+      stats.push(['待导入', plan.counts.items, '条']);
+    }
+    stats.push(['重复跳过', plan.counts.duplicates, '条']);
+    stats.push(['异常', plan.invalid.length, '条']);
+    stats.push(['新增分类', plan.newCats.length, '个']);
+    $('#import-summary').innerHTML = stats.map(function (x) {
+      return '<div class="import-stat"><b>' + x[1] + '</b><span>' + x[0] + ' · ' + x[2] + '</span></div>';
+    }).join('');
+    $('#import-detail').innerHTML = plan.newCats.length
+      ? plan.newCats.map(function (c) { return '<span class="import-chip">新增分类：' + esc(c) + '（非户外）</span>'; }).join('')
+      : '';
+    var errBox = $('#import-errors');
+    if (plan.invalid.length) {
+      var shown = plan.invalid.slice(0, 100);
+      errBox.innerHTML = shown.map(function (e) {
+        return '<div class="import-err">' + esc(e.label) + '：' + esc(e.reasons.join('；')) + '</div>';
+      }).join('') + (plan.invalid.length > 100
+        ? '<div class="import-err"><small>还有 ' + (plan.invalid.length - 100) + ' 条未展开</small></div>' : '');
+    } else {
+      errBox.innerHTML = '<div class="form-tip">没有异常行。</div>';
+    }
+    $('#import-note').textContent = importPreviewNote(plan);
+    var btn = $('#btn-import-run');
+    var valid = isJson
+      ? (plan.counts.items + plan.counts.gear + plan.counts.trips + plan.counts.tripGear + plan.counts.usage + plan.counts.templates)
+      : plan.counts.items;
+    plan.validTotal = valid;
+    btn.disabled = valid <= 0;
+    btn.textContent = valid <= 0 ? '没有可导入的数据' : (plan.invalid.length ? '跳过 ' + plan.invalid.length + ' 条异常并导入' : '确认导入');
+  }
+
+  function openImportPreview(plan) {
+    if (!plan) return;
+    pendingImportPlan = plan;
+    renderImportPreview(plan);
+    openSheet('#import-sheet');
+    setTimeout(function () {
+      var b = $('#btn-import-cancel');
+      if (b) b.focus();
+    }, 60);
+  }
+
+  function cancelImportPlan() {
+    pendingImportPlan = null;
+    closeSheet('#import-sheet');
+  }
+
+  function confirmImportPlan() {
+    if (pendingImportPlan) commitImportPlan(pendingImportPlan);
+  }
+
+  function importKeySpecs() {
+    return [
+      { k: 'db', key: LS, user: '台账数据（gearLedger.v2）' },
+      { k: 'cats', key: LS_CATS, user: '分类列表（gearLedger.cats）' },
+      { k: 'outdoor', key: LS_OUTDOOR_CATS, user: '户外标记（gearLedger.outdoorCats）' }
+    ];
+  }
+
+  function importReadKeyState(snapshot, newRaw, key) {
+    try {
+      var raw = localStorage.getItem(key);
+      if (raw === snapshot) return 'old';
+      if (raw === newRaw) return 'new';
+      return 'unknown';
+    } catch (e) { return 'unknown'; }
+  }
+
+  function importApplyDiskState(states) {
+    if (states.db === 'new') {
+      try {
+        var raw = localStorage.getItem(LS);
+        var obj = raw == null ? null : JSON.parse(raw);
+        if (obj && Array.isArray(obj.items) && Array.isArray(obj.gear) && Array.isArray(obj.trips) &&
+            Array.isArray(obj.tripGear) && Array.isArray(obj.usage) && Array.isArray(obj.templates)) {
+          DB = obj;
+        }
+      } catch (e) {}
+    }
+    if (states.cats === 'new') {
+      try {
+        var c = JSON.parse(localStorage.getItem(LS_CATS) || '[]');
+        if (Array.isArray(c)) CATS = c.filter(function (x) { return typeof x === 'string' && x; });
+      } catch (e) {}
+    }
+    if (states.outdoor === 'new') {
+      try {
+        var o = JSON.parse(localStorage.getItem(LS_OUTDOOR_CATS) || 'null');
+        if (o && typeof o === 'object') OUTDOOR_CATS = o;
+      } catch (e) {}
+    }
+  }
+
+  function importWriteKeyVerified(key, value) {
+    try {
+      localStorage.setItem(key, value);
+      return localStorage.getItem(key) === value;
+    } catch (e) { return false; }
+  }
+
+  function importRestoreKeyVerified(key, raw) {
+    try {
+      if (raw == null) {
+        localStorage.removeItem(key);
+        return localStorage.getItem(key) == null;
+      }
+      localStorage.setItem(key, raw);
+      return localStorage.getItem(key) === raw;
+    } catch (e) { return false; }
+  }
+
+  function showImportRecoveryBanner(title, body) {
+    var el = $('#import-recovery-banner');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'import-recovery-banner';
+      el.className = 'import-banner';
+      el.setAttribute('role', 'alert');
+      document.body.appendChild(el);
+    }
+    el.innerHTML = '<b>' + esc(title) + '</b>' + esc(body);
+  }
+
+  function hideImportRecoveryBanner() {
+    var el = $('#import-recovery-banner');
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+
+  function buildCsvImportPlan(text, sourceName) {
+    var records = parseCSVRecords(text);
+    if (records.length < 2) { toast('文件里没有可导入的数据'); return null; }
+    var seen = {};
+    (DB.items || []).forEach(function (it) {
+      if (!it.deleted) seen[itemKey(it.name, it.purchaseDate, it.price, it.qty)] = true;
+    });
+    var next = importCloneDB(DB);
+    var importedAt = Date.now();
+    var valid = 0, duplicates = 0, invalid = [];
+    var validItems = [];
+    for (var i = 1; i < records.length; i++) {
+      var rec = records[i], cols = rec.cells || [];
+      var allEmpty = true;
+      for (var a = 0; a < cols.length; a++) if (String(cols[a] == null ? '' : cols[a]).trim()) { allEmpty = false; break; }
+      if (allEmpty) continue;
+      var name = String(cols[0] || '').trim();
+      var d = importTextDate(cols[2]);
+      var p = importTextNumber(cols[3], 'price');
+      var q = importTextNumber(cols[4], 'qty');
+      var ex = importTextNumber(cols[5], 'extra');
+      var life = importTextNumber(cols[6], 'life');
+      var used = importTextNumber(cols[9], 'used');
+      var reasons = [];
+      if (!name) reasons.push('名称为空');
+      if (!d.ok) reasons.push(d.reason);
+      if (!p.ok) reasons.push('价格' + p.reason);
+      if (!q.ok) reasons.push(q.reason);
+      if (!ex.ok) reasons.push('附加费用' + ex.reason);
+      if (!life.ok) reasons.push('计划年限' + life.reason);
+      if (!used.ok) reasons.push('已用次数' + used.reason);
+      if (reasons.length) { invalid.push({ label: '第 ' + rec.line + ' 行', reasons: reasons }); continue; }
+      var key = itemKey(name, d.value, p.value, q.value);
+      if (seen[key]) { duplicates++; continue; }
+      seen[key] = true;
+      var cName = String(cols[1] || '').trim() || '其他';
+      var item = {
+        id: uid(), name: name, cat: cName, purchaseDate: d.value,
+        price: p.value, qty: q.value, extra: ex.value, lifeValue: life.value,
+        lifeUnit: ['年', '月', '天'].indexOf(cols[7]) >= 0 ? cols[7] : '年',
+        hasExpiry: life.value > 0,
+        status: ['服役中', '预备役', '已退役'].indexOf(cols[8]) >= 0 ? cols[8] : '服役中',
+        subtractResale: false, resale: 0,
+        useMode: used.value > 0 ? (isOutdoorCat(cName) ? 'trip' : 'manual') : 'none',
+        trackPerUse: used.value > 0, baseCount: used.value, useLog: [],
+        notes: cols[10] || '', icon: '📦', order: nextTopOrder(next.items), updatedAt: importedAt
+      };
+      next.items.unshift(item);
+      validItems.push(item);
+      valid++;
+    }
+    ensureUsageData(next, { noSave: true });
+    var newCats = importNewCats(validItems, CATS);
+    var nextCats = CATS.slice();
+    newCats.forEach(function (c) { nextCats.push(c); });
+    var nextOutdoor = importOutdoorMap(DB.items, CATS);
+    nextCats.forEach(function (c) { if (nextOutdoor[c] == null) nextOutdoor[c] = false; });
+    newCats.forEach(function (c) { nextOutdoor[c] = false; });
+    var guard = importGuardNow();
+    if (!guard) { toast('无法读取当前本地数据'); return null; }
+    return {
+      kind: 'csv', sourceName: sourceName,
+      counts: { items: valid, duplicates: duplicates, gear: 0, trips: 0, tripGear: 0, usage: 0, templates: 0 },
+      invalid: invalid, newCats: newCats, nextDB: next, nextCats: nextCats, nextOutdoor: nextOutdoor,
+      guard: guard, demoText: ''
+    };
+  }
+
+  function buildBackupImportPlan(text, sourceName) {
+    var data;
+    try { data = JSON.parse(text); } catch (e) { toast('文件格式不对，不是备份文件'); return null; }
+    if (!data || typeof data !== 'object' || (!Array.isArray(data.items) && !Array.isArray(data.gear))) {
+      toast('文件里没有台账数据'); return null;
+    }
+    var keys = ['items', 'gear', 'trips', 'tripGear', 'usage', 'templates'];
+    for (var k = 0; k < keys.length; k++) {
+      if (data[keys[k]] != null && !Array.isArray(data[keys[k]])) { toast('备份结构不完整'); return null; }
+    }
+    var invalid = [];
+    function arr(name) { return Array.isArray(data[name]) ? data[name] : []; }
+    function invalidObj(name, idx) { invalid.push({ label: name + '第 ' + idx + ' 项', reasons: ['不是有效对象'] }); }
+    var items = [], gear = [], trips = [], tripGear = [], usage = [], templates = [];
+    arr('items').forEach(function (x, idx) {
+      if (!x || typeof x !== 'object') { invalidObj('资产', idx + 1); return; }
+      var reasons = [];
+      if (!x.deleted) {
+        if (!String(x.name == null ? '' : x.name).trim()) reasons.push('名称为空');
+        if (x.purchaseDate != null && String(x.purchaseDate).trim() !== '') {
+          var d = importTextDate(x.purchaseDate); if (!d.ok) reasons.push(d.reason);
+        }
+        if (x.price != null && x.price !== '') { var p = importJsonNumber(x.price, 'price'); if (!p.ok) reasons.push('价格' + p.reason); }
+        if (x.qty != null && x.qty !== '') { var q = importJsonNumber(x.qty, 'qty'); if (!q.ok) reasons.push(q.reason); }
+        if (x.extra != null && x.extra !== '') { var ex = importJsonNumber(x.extra, 'extra'); if (!ex.ok) reasons.push('附加费用' + ex.reason); }
+        if (x.lifeValue != null && x.lifeValue !== '') { var lf = importJsonNumber(x.lifeValue, 'life'); if (!lf.ok) reasons.push('计划年限' + lf.reason); }
+        if (x.baseCount != null && x.baseCount !== '') { var bc = importJsonNumber(x.baseCount, 'used'); if (!bc.ok) reasons.push('已用次数' + bc.reason); }
+      }
+      if (reasons.length) { invalid.push({ label: '资产第 ' + (idx + 1) + ' 项', reasons: reasons }); return; }
+      items.push(x);
+    });
+    arr('gear').forEach(function (x, idx) {
+      if (!x || typeof x !== 'object') { invalidObj('装备', idx + 1); return; }
+      if (!x.deleted && !String(x.name == null ? '' : x.name).trim()) {
+        invalid.push({ label: '装备第 ' + (idx + 1) + ' 项', reasons: ['名称为空'] }); return;
+      }
+      gear.push(x);
+    });
+    [['trips', trips, '行程'], ['tripGear', tripGear, '行程装备'], ['usage', usage, '使用记录'], ['templates', templates, '模板']].forEach(function (d) {
+      arr(d[0]).forEach(function (x, idx) {
+        if (!x || typeof x !== 'object') { invalidObj(d[2], idx + 1); return; }
+        d[1].push(x);
+      });
+    });
+    var importedAt = Date.now();
+    items.forEach(function (x) { if (!x.id) x.id = uid(); if (!Array.isArray(x.useLog)) x.useLog = []; fillImportedUpdatedAt(x, importedAt); });
+    gear.forEach(function (x) {
+      if (!x.id) x.id = newGearId();
+      if (!Array.isArray(x.tags)) x.tags = [];
+      if (!Array.isArray(x.specs)) x.specs = [];
+      if (!Array.isArray(x.perf)) x.perf = [];
+      fillImportedUpdatedAt(x, importedAt);
+    });
+    trips.forEach(function (x) { if (!x.id) x.id = uid(); });
+    tripGear.forEach(function (x) { if (!x.id) x.id = uid(); });
+    usage.forEach(function (x) { if (!x.id) x.id = uid(); });
+    templates.forEach(function (x) { if (!x.id) x.id = uid(); });
+
+    var localIds = {}, existingKeys = {};
+    (DB.items || []).forEach(function (x) {
+      if (!x) return;
+      if (x.id) localIds[x.id] = true;
+      if (x.deleted || x.demo) return;
+      existingKeys[importDedupeKey(x)] = true;
+    });
+    var duplicates = 0;
+    items = items.filter(function (x) {
+      var key = importDedupeKey(x);
+      if (!localIds[x.id] && existingKeys[key]) { duplicates++; return false; }
+      existingKeys[key] = true;
+      return true;
+    });
+    var base = importCloneDB(DB);
+    var next = {
+      items: mergeById(base.items, items), gear: mergeById(base.gear, gear),
+      trips: mergeById(base.trips, trips), tripGear: mergeById(base.tripGear, tripGear),
+      usage: mergeById(base.usage, usage), templates: mergeById(base.templates, templates)
+    };
+    var willRemoveDemo = items.some(function (x) { return x && !x.demo; });
+    var demoPreview = willRemoveDemo ? collectDemoCleanup(next) : emptyDemoCleanup();
+    var demoTotal = demoPreview.items.length + demoPreview.gear.length + demoPreview.usage.length;
+    var demoRefs = demoPreview.refItems.length + demoPreview.refTemplateItems + demoPreview.refTripGear.length;
+    var systemConflict = demoPreview.systemRefTemplates || [];
+    if (willRemoveDemo && systemConflict.length) {
+      var names = systemConflict.slice(0, 3).map(function (r) { return '「' + (r.tpl.name || '未命名系统模板') + '」'; }).join('、');
+      var more = systemConflict.length > 3 ? ' 等 ' + systemConflict.length + ' 个系统模板' : '';
+      var abortMsg = '导入已中止，数据未改动：备份中的系统模板 ' + names + more +
+        ' 引用了将被物理删除的示例资产或装备（' + demoPreview.systemRefItems +
+        ' 处引用）。系统模板不能修改，继续导入会留下悬空引用。请先在模板里移除这些引用，或改用用户模板后再导入。';
+      if (window.alert) window.alert(abortMsg); else toast(abortMsg);
+      return null;
+    }
+    if (willRemoveDemo) applyDemoCleanup(next, demoPreview);
+    normalizeGearData(next.gear, next.items);
+    ensureUsageData(next, { noSave: true });
+    var newCats = importNewCats(items, CATS);
+    var nextCats = CATS.slice();
+    newCats.forEach(function (c) { nextCats.push(c); });
+    var nextOutdoor = importOutdoorMap(DB.items, CATS);
+    nextCats.forEach(function (c) { if (nextOutdoor[c] == null) nextOutdoor[c] = false; });
+    newCats.forEach(function (c) { nextOutdoor[c] = false; });
+    var guard = importGuardNow();
+    if (!guard) { toast('无法读取当前本地数据'); return null; }
+    var demoText = '';
+    if (willRemoveDemo && demoTotal) {
+      demoText = '备份里有真实资产，导入后会物理删除示例数据：资产 ' + demoPreview.items.length +
+        ' 条、装备 ' + demoPreview.gear.length + ' 件、使用记录 ' + demoPreview.usage.length +
+        ' 条；相关引用会先解绑' + (demoRefs ? '（' + demoRefs + ' 处）' : '') + '。删除后无法在应用内恢复。';
+    }
+    return {
+      kind: 'json', sourceName: sourceName,
+      counts: { items: items.length, gear: gear.length, trips: trips.length, tripGear: tripGear.length, usage: usage.length, templates: templates.length, duplicates: duplicates },
+      invalid: invalid, newCats: newCats, nextDB: next, nextCats: nextCats, nextOutdoor: nextOutdoor,
+      guard: guard, demoText: demoText, demoRemovedCount: willRemoveDemo ? demoTotal : 0
+    };
+  }
+
+  function commitImportPlan(plan) {
+    if (!plan || !plan.guard) return;
+    if (window.Cloud && Cloud.status && Cloud.status() === 'syncing') {
+      toast('同步进行中，请稍后再导入');
+      return;
+    }
+    if (!importGuardMatches(plan.guard)) {
+      cancelImportPlan();
+      toast('数据已变化，请重新选择文件导入');
+      return;
+    }
+    priorLocalSaveState = localSaveState;
+    priorCloudBlocked = !!(window.Cloud && Cloud.isLocalSaveBlocked && Cloud.isLocalSaveBlocked());
+    var priorMarker = importRawSafe(LS_IMPORT_RECOVERY);
+    if (!priorMarker.ok) { toast('无法读取导入安全状态，已中止'); return; }
+    var hadPriorUnsafe = priorMarker.raw != null;
+    var dbRaw = importRawSafe(LS), catsRaw = importRawSafe(LS_CATS), outdoorRaw = importRawSafe(LS_OUTDOOR_CATS);
+    if (!dbRaw.ok || !catsRaw.ok || !outdoorRaw.ok) { toast('无法读取当前本地数据，已中止导入'); return; }
+    var snapshot = { db: dbRaw.raw, cats: catsRaw.raw, outdoor: outdoorRaw.raw };
+    var newRaw;
+    try {
+      newRaw = {
+        db: JSON.stringify(plan.nextDB),
+        cats: JSON.stringify(plan.nextCats),
+        outdoor: JSON.stringify(plan.nextOutdoor)
+      };
+    } catch (e) { toast('导入数据无法序列化，已中止'); return; }
+
+    if (!writeImportRecoveryMarker('committing')) {
+      importSyncHeld = true;
+      importRecoveryUnsafe = true;
+      applyImportSyncHold();
+      showImportRecoveryBanner('导入安全状态未确认', '导入未开始，同步已暂停。请刷新检查或重新导入完整备份。');
+      closeSheet('#import-sheet');
+      pendingImportPlan = null;
+      toast('无法确认导入安全状态，已暂停同步');
+      return;
+    }
+
+    importSyncHeld = true;
+    if (window.Cloud && Cloud.setImportSyncBlocked) Cloud.setImportSyncBlocked(true);
+    if (window.Cloud && Cloud.cancelScheduledSync) Cloud.cancelScheduledSync();
+
+    var specs = importKeySpecs();
+    var values = { db: newRaw.db, cats: newRaw.cats, outdoor: newRaw.outdoor };
+    var attempted = [];
+    var failed = null;
+    for (var i = 0; i < specs.length; i++) {
+      var sp = specs[i];
+      attempted.push(sp);
+      if (!importWriteKeyVerified(sp.key, values[sp.k])) { failed = sp; break; }
+    }
+
+    if (failed) {
+      var allRolled = true;
+      for (var r = attempted.length - 1; r >= 0; r--) {
+        if (!importRestoreKeyVerified(attempted[r].key, snapshot[attempted[r].k])) allRolled = false;
+      }
+      closeSheet('#import-sheet');
+      pendingImportPlan = null;
+      if (allRolled) {
+        if (hadPriorUnsafe) {
+          if (restoreImportRecoveryRaw(priorMarker.raw)) {
+            showImportRecoveryBanner('导入失败，上次安全状态仍未恢复', '本次失败已回滚；同步继续暂停。请先导出备份，再处理上次导入状态。');
+          } else {
+            showImportRecoveryBanner('导入失败，安全状态无法确认', '本次失败已回滚，但安全标记恢复失败；同步已暂停，请刷新检查。');
+          }
+          importSyncHeld = true;
+          importRecoveryUnsafe = true;
+          toast('导入失败，上次安全状态仍未恢复');
+        } else if (clearImportRecoveryUnsafe()) {
+          importRecoveryUnsafe = false;
+          importSyncHeld = false;
+          hideImportRecoveryBanner();
+          toast('导入失败，数据未改动');
+        } else {
+          showImportRecoveryBanner('导入失败，安全状态无法清除', '数据未改动，但安全标记未能清除；同步已暂停，请刷新检查。');
+          toast('导入失败，数据未改动');
+        }
+      } else {
+        var states = {
+          db: importReadKeyState(snapshot.db, newRaw.db, LS),
+          cats: importReadKeyState(snapshot.cats, newRaw.cats, LS_CATS),
+          outdoor: importReadKeyState(snapshot.outdoor, newRaw.outdoor, LS_OUTDOOR_CATS)
+        };
+        importApplyDiskState(states);
+        writeImportRecoveryMarker('partial', states);
+        importSyncHeld = true;
+        importRecoveryUnsafe = true;
+        applyImportSyncHold();
+        showImportRecoveryBanner('部分数据已写入', '台账、分类或户外标记可能已部分变化；同步已暂停。请先导出备份，再刷新检查。');
+        if (window.alert) window.alert('部分数据已写入，涉及：' +
+          specs.map(function (x) { return x.user + '（' + states[x.k] + '）'; }).join('；'));
+        try { renderAssets(); renderGear(); renderTrips(); renderStats(); } catch (e) {}
+        toast('部分数据已写入，同步已暂停');
+      }
+      return;
+    }
+
+    /* 三键全部成功：先应用内存，再失效基线。 */
+    DB = plan.nextDB;
+    CATS = plan.nextCats;
+    OUTDOOR_CATS = plan.nextOutdoor;
+    var inv = invalidateSyncBaseline('import');
+    clearPendingBaselineSnapshot();
+    if (inv === 'failed') {
+      if (priorLocalSaveState === 'ok') markLocalWriteOk();
+      writeImportRecoveryMarker('baseline');
+      importSyncHeld = true;
+      importRecoveryUnsafe = true;
+      applyImportSyncHold();
+      showImportRecoveryBanner('数据已导入本机，同步已暂停', '旧同步基线未能安全失效。请先导出备份并重新连接，恢复前不要继续同步。');
+      try { renderAssets(); renderGear(); renderTrips(); renderStats(); } catch (e) {}
+      closeSheet('#import-sheet');
+      pendingImportPlan = null;
+      toast('数据已导入本机，但同步已暂停');
+      return;
+    }
+    if (!clearImportRecoveryUnsafe()) {
+      importSyncHeld = true;
+      importRecoveryUnsafe = true;
+      applyImportSyncHold();
+      showImportRecoveryBanner('导入安全标记未能清除', '数据已写入本机，但安全标记清除失败；同步继续暂停，请刷新检查。');
+      closeSheet('#import-sheet');
+      pendingImportPlan = null;
+      toast('导入安全标记未能清除');
+      return;
+    }
+    var preserve = (priorLocalSaveState !== 'ok') || priorCloudBlocked;
+    var result = finishLocalSaveSuccess({ preserveExistingBlock: preserve });
+    hideImportRecoveryBanner();
+    clearConflictItems();
+    try { renderAssets(); renderGear(); renderTrips(); renderStats(); renderMine(); } catch (e) {}
+    closeSheet('#import-sheet');
+    if (result && result.syncOk) {
+      toast(plan.kind === 'json'
+        ? ('已导入备份：物品 ' + plan.counts.items + ' 条' + (plan.counts.duplicates ? '，跳过重复 ' + plan.counts.duplicates + ' 条' : '') + '，装备 ' + plan.counts.gear + ' 件，行程 ' + plan.counts.trips + ' 条' + (plan.demoRemovedCount ? '，清理示例 ' + plan.demoRemovedCount + ' 条' : ''))
+        : ('已导入 ' + plan.counts.items + ' 条' + (plan.counts.duplicates ? '，跳过重复 ' + plan.counts.duplicates + ' 条' : '')));
+    } else if (preserve) {
+      toast('已导入，但原有本地保存/同步阻断仍在，同步未恢复');
+    } else {
+      toast('已导入，但同步已暂停');
+    }
+    pendingImportPlan = null;
+  }
+
+  function importCSV(file) {
+    readImportText(file, function (text) {
+      text = text.replace(/^﻿/, '');
+      var plan = buildCsvImportPlan(text, file && file.name ? file.name : 'CSV 文件');
+      if (plan) openImportPreview(plan);
+    });
+  }
+
+  /* 整段解析，支持引号里带换行和逗号；保留物理起始行号 */
+  function parseCSVRecords(text) {
+    var rows = [], row = [], cur = '', q = false, line = 1, start = 1;
+    function finish() { row.push(cur); rows.push({ cells: row, line: start }); row = []; cur = ''; }
     for (var i = 0; i < text.length; i++) {
       var ch = text[i];
       if (q) {
         if (ch === '"') {
           if (text[i + 1] === '"') { cur += '"'; i++; }
           else q = false;
-        } else cur += ch;
+        } else if (ch === '\n') { cur += ch; line++; }
+        else cur += ch;
       } else if (ch === '"') {
         q = true;
       } else if (ch === ',') {
         row.push(cur); cur = '';
       } else if (ch === '\n') {
-        row.push(cur); rows.push(row); row = []; cur = '';
-      } else if (ch !== '\r') {
+        finish(); line++; start = line;
+      } else if (ch !== '\n') {
         cur += ch;
       }
     }
-    if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+    if (cur !== '' || row.length) finish();
     return rows;
   }
 
@@ -4510,169 +5842,385 @@
     return name + '|' + total;
   }
 
-  /* 清理重复物品：同名同价的多余副本「软删除」（会同步到其他设备，避免复活），
-     每组保留记录最完整的一条（使用记录 > 备注 > 累计次数，仍打平则保留更早那条）。
-     有真实数据时，顺手把示例数据也清掉。用于误导入 / 重复导入后的补救 */
-  function cleanDuplicates() {
+  /* ---------- OPT-05：清理计划 ---------- */
+  /* 重复项保留判据保持原样，OPT-10 再统一调整。 */
+  /* ---------- OPT-10：重复项保留判据 ---------- */
+  function cleanupNotesScore(x) {
+    var s = String(x && x.notes != null ? x.notes : '').replace(/\s+/g, ' ').trim();
+    return s ? 1 : 0;
+  }
+
+  /* Q-05：有效 usage 数（count 累加，排除 deleted/demo/owner-demo）降序 →
+     有备注优先 → updatedAt 升序 → id 字典序升序。
+     validUsage 由 buildCleanupPlan 从 DB.usage 现场汇总，避免缓存过期。 */
+  function cleanupRetentionSort(a, b, validUsage) {
+    var ua = validUsage[a.id] || 0;
+    var ub = validUsage[b.id] || 0;
+    if (ua !== ub) return ub - ua;
+
+    var na = cleanupNotesScore(a);
+    var nb = cleanupNotesScore(b);
+    if (na !== nb) return nb - na;
+
+    var ta = Number(a.updatedAt) || 0;
+    var tb = Number(b.updatedAt) || 0;
+    if (ta !== tb) return ta - tb;
+
+    var ia = String(a.id == null ? '' : a.id);
+    var ib = String(b.id == null ? '' : b.id);
+    return ia < ib ? -1 : (ia > ib ? 1 : 0);
+  }
+
+  function cleanupValidUsageCounts() {
+    var counts = {};
+    (DB.usage || []).forEach(function (u) {
+      if (!u || u.deleted || !u.assetId || usageIsDemo(u)) return;
+      var n = Number(u.count);
+      if (!isFinite(n) || n <= 0) return;
+      counts[u.assetId] = (counts[u.assetId] || 0) + n;
+    });
+    return counts;
+  }
+
+  function emptyDemoCleanup() {
+    return {
+      items: [], gear: [], usage: [], itemIds: {}, gearIds: {},
+      refItems: [], refTemplates: [], refTemplateItems: 0, refTripGear: [],
+      systemRefTemplates: [], systemRefItems: 0
+    };
+  }
+
+  /* 只计算“哪些示例数据要删、哪些引用要解绑”，不修改任何记录。
+     usage 的 demo 判定使用 usageIsDemoIn：记录自身 demo 或所属资产 demo。 */
+  function collectDemoCleanup(dbObj) {
+    var items = (dbObj && dbObj.items) || [];
+    var gear = (dbObj && dbObj.gear) || [];
+    var usage = (dbObj && dbObj.usage) || [];
+    var templates = (dbObj && dbObj.templates) || [];
+    var tripGear = (dbObj && dbObj.tripGear) || [];
+
+    var demoItems = items.filter(function (x) { return x && x.demo; });
+    var demoGear = gear.filter(function (x) { return x && x.demo; });
+    var demoUsage = usage.filter(function (u) { return u && usageIsDemoIn(u, items); });
+
+    var itemIds = {}, gearIds = {};
+    demoItems.forEach(function (x) { if (x.id) itemIds[x.id] = true; });
+    demoGear.forEach(function (x) { if (x.id) gearIds[x.id] = true; });
+
+    var refItems = items.filter(function (x) {
+      return x && !x.deleted && !x.demo && x.catalogId && gearIds[x.catalogId];
+    });
+
+    var refTemplates = [], refTemplateItems = 0;
+    var systemRefTemplates = [], systemRefItems = 0;
+    templates.forEach(function (t) {
+      if (!t || t.deleted) return;
+      var refs = [];
+      (t.items || []).forEach(function (it) {
+        if (!it) return;
+        if ((it.gearId && gearIds[it.gearId]) || (it.assetId && itemIds[it.assetId])) refs.push(it);
+      });
+      if (!refs.length) return;
+      if (t.system) {
+        /* 系统模板只读：不能解绑，只能把冲突交给调用方中止/提示。 */
+        systemRefTemplates.push({ tpl: t, items: refs });
+        systemRefItems += refs.length;
+      } else {
+        refTemplates.push({ tpl: t, items: refs });
+        refTemplateItems += refs.length;
+      }
+    });
+
+    var refTripGear = tripGear.filter(function (g) {
+      return g && !g.deleted && g.assetId && itemIds[g.assetId];
+    });
+
+    return {
+      items: demoItems, gear: demoGear, usage: demoUsage,
+      itemIds: itemIds, gearIds: gearIds,
+      refItems: refItems, refTemplates: refTemplates,
+      refTemplateItems: refTemplateItems, refTripGear: refTripGear,
+      systemRefTemplates: systemRefTemplates, systemRefItems: systemRefItems
+    };
+  }
+
+  /* 执行示例数据清理：先解绑引用，再物理移除 demo。
+     被修改的真实资产/用户模板/tripGear 都推进 updatedAt，避免同步时被旧版本覆盖。 */
+  function applyDemoCleanup(dbObj, plan) {
+    var now = Date.now();
+    (plan.refItems || []).forEach(function (it) {
+      if (it.catalogId && plan.gearIds[it.catalogId]) it.catalogId = null;
+      it.updatedAt = now;
+    });
+    (plan.refTemplates || []).forEach(function (r) {
+      (r.items || []).forEach(function (it) {
+        if (it.gearId && plan.gearIds[it.gearId]) it.gearId = '';
+        if (it.assetId && plan.itemIds[it.assetId]) it.assetId = '';
+      });
+      r.tpl.updatedAt = now;
+    });
+    (plan.refTripGear || []).forEach(function (g) {
+      if (g.assetId && plan.itemIds[g.assetId]) g.assetId = '';
+      g.updatedAt = now;
+    });
+
+    var demoUsageIds = {};
+    (plan.usage || []).forEach(function (u) { if (u && u.id) demoUsageIds[u.id] = true; });
+    var demoUsage = plan.usage || [];
+
+    if ((plan.items || []).length) {
+      dbObj.items = (dbObj.items || []).filter(function (x) { return !x || !x.demo; });
+    }
+    if ((plan.gear || []).length) {
+      dbObj.gear = (dbObj.gear || []).filter(function (x) { return !x || !x.demo; });
+    }
+    if (demoUsage.length) {
+      dbObj.usage = (dbObj.usage || []).filter(function (u) {
+        if (!u) return false;
+        if (u.demo) return false;
+        if (u.id && demoUsageIds[u.id]) return false;
+        if (!u.id && demoUsage.indexOf(u) >= 0) return false;
+        return true;
+      });
+    }
+
+    return {
+      items: (plan.items || []).length,
+      gear: (plan.gear || []).length,
+      usage: demoUsage.length,
+      refs: (plan.refItems || []).length + (plan.refTemplateItems || 0) + (plan.refTripGear || []).length
+    };
+  }
+
+  function countLiveRecords(list) {
+    return (list || []).filter(function (x) { return x && !x.deleted; }).length;
+  }
+
+  function buildCleanupPlan() {
     var groups = {};
     (DB.items || []).forEach(function (x) {
-      /* 示例数据不参与「重复」判定：它下面会整组清掉，
-         若和真实记录同名同价混在一起判重，会出现「真记录被当副本删掉」 */
       if (!x || x.deleted || x.demo) return;
       var k = importDedupeKey(x);
       (groups[k] = groups[k] || []).push(x);
     });
     var dupGroups = Object.keys(groups).filter(function (k) { return groups[k].length > 1; });
-    var dupCount = dupGroups.reduce(function (s, k) { return s + groups[k].length - 1; }, 0);
-    var hasReal = hasRealData();
-    var demoCount = hasReal
-      ? (DB.items || []).filter(function (x) { return x && x.demo && !x.deleted; }).length
-      : 0;
+    var validUsage = cleanupValidUsageCounts();
+    var dupItems = [];
+    dupGroups.forEach(function (k) {
+      var list = groups[k].slice().sort(function (a, b) {
+        return cleanupRetentionSort(a, b, validUsage);
+      });
+      dupItems = dupItems.concat(list.slice(1));
+    });
+    var dupIds = {};
+    dupItems.forEach(function (x) { if (x.id) dupIds[x.id] = true; });
 
-    /* 失效使用记录：关联资产已经不在了（示例物品清掉后留下的老记录），
-       它们的 demo 标记可能是老版本留下的 false，只能靠「找不到资产」来识别 */
+    /* 与现状一致：只有台账里已有真实资产时，才提供示例/失效记录清理。 */
+    var hasReal = hasRealData();
+    var demo = hasReal ? collectDemoCleanup(DB) : emptyDemoCleanup();
+    demo.refItems = (demo.refItems || []).filter(function (x) { return !dupIds[x.id]; });
+
+    /* Q-14：只有资产 id 确实不存在才算真孤儿；
+       资产已软删除时 usage 仍保留，不能当孤儿清理。 */
     var liveIds = {};
-    (DB.items || []).forEach(function (x) { if (x && !x.deleted) liveIds[x.id] = true; });
+    (DB.items || []).forEach(function (x) { if (x && x.id) liveIds[x.id] = true; });
     var orphanUsage = [];
     if (hasReal) {
       (DB.usage || []).forEach(function (u) {
-        if (!u || u.deleted || u.demo) return;
+        if (!u || u.deleted || usageIsDemoIn(u, DB.items)) return;
         if (u.assetId && !liveIds[u.assetId]) orphanUsage.push(u);
       });
     }
 
-    if (!dupCount && !demoCount && !orphanUsage.length) { toast('没有发现重复物品、示例数据或失效记录'); return; }
+    var plan = {
+      totals: {
+        items: countLiveRecords(DB.items),
+        gear: countLiveRecords(DB.gear),
+        trips: countLiveRecords(DB.trips),
+        tripGear: countLiveRecords(DB.tripGear),
+        usage: countLiveRecords(DB.usage),
+        templates: countLiveRecords(DB.templates)
+      },
+      dupItems: dupItems,
+      demo: demo,
+      orphanUsage: orphanUsage,
+      systemConflict: demo.systemRefTemplates || []
+    };
+    plan.blockedBySystemTemplates = plan.systemConflict.length > 0;
+    plan.hasAction = !!(plan.dupItems.length || plan.demo.items.length || plan.demo.gear.length ||
+      plan.demo.usage.length || plan.orphanUsage.length || plan.demo.refItems.length ||
+      plan.demo.refTripGear.length || plan.demo.refTemplateItems);
+    return plan;
+  }
 
+  function cleanupPlanSignature(plan) {
+    function ids(list) {
+      return (list || []).map(function (x) { return x && x.id ? x.id : ''; }).sort().join(',');
+    }
+    var tpl = (plan.demo.refTemplates || []).map(function (r) {
+      return (r.tpl.id || '') + ':' + ids(r.items);
+    }).sort().join(';');
+    return [
+      plan.dupItems.length, plan.demo.items.length, plan.demo.gear.length,
+      plan.demo.usage.length, plan.orphanUsage.length, plan.demo.refItems.length,
+      plan.demo.refTripGear.length, plan.demo.refTemplateItems,
+      ids(plan.dupItems), ids(plan.demo.items), ids(plan.demo.gear), ids(plan.demo.usage),
+      ids(plan.orphanUsage), ids(plan.demo.refItems), ids(plan.demo.refTripGear), tpl
+    ].join('|');
+  }
+
+  function cleanActionText(plan, key) {
     var parts = [];
-    if (dupCount) parts.push(dupCount + ' 条重复物品（保留记录最完整的一条）');
-    if (demoCount) parts.push(demoCount + ' 条示例数据');
-    if (orphanUsage.length) parts.push(orphanUsage.length + ' 条失效使用记录');
-    if (!confirm('将清理 ' + parts.join(' 和 ') + '，清掉的物品会移入回收站。继续吗？')) return;
+    if (key === 'items') {
+      if (plan.demo.items.length) parts.push('<span class="hard">示例 ' + plan.demo.items.length + ' 条物理删除</span>');
+      if (plan.dupItems.length) parts.push('<span class="soft">重复 ' + plan.dupItems.length + ' 条软删除</span>');
+      if (plan.demo.refItems.length) parts.push('解绑 ' + plan.demo.refItems.length + ' 条资产记录中的装备引用');
+    } else if (key === 'gear') {
+      if (plan.demo.gear.length) parts.push('<span class="hard">示例 ' + plan.demo.gear.length + ' 件物理删除</span>');
+    } else if (key === 'tripGear') {
+      if (plan.demo.refTripGear.length) parts.push('解绑 ' + plan.demo.refTripGear.length + ' 条记录中的资产引用');
+    } else if (key === 'usage') {
+      if (plan.demo.usage.length) parts.push('<span class="hard">示例 ' + plan.demo.usage.length + ' 条物理删除</span>');
+      if (plan.orphanUsage.length) parts.push('<span class="soft">失效 ' + plan.orphanUsage.length + ' 条软删除</span>');
+    } else if (key === 'templates') {
+      if (plan.demo.refTemplateItems) {
+        parts.push('解绑 ' + plan.demo.refTemplateItems + ' 项引用（涉及 ' + plan.demo.refTemplates.length + ' 个模板）');
+      }
+    }
+    return parts.length ? parts.join('；') : '<span class="keep">不改动</span>';
+  }
 
-    var now = Date.now(), removed = 0;
-    dupGroups.forEach(function (k) {
-      var list = groups[k].slice().sort(function (a, b) {
-        var sa = (a.useLog || []).length + (a.notes ? 1 : 0) + ((Number(a.baseCount) || 0) > 0 ? 1 : 0);
-        var sb = (b.useLog || []).length + (b.notes ? 1 : 0) + ((Number(b.baseCount) || 0) > 0 ? 1 : 0);
-        if (sa !== sb) return sb - sa;
-        return (a.updatedAt || 0) - (b.updatedAt || 0);
-      });
-      list.slice(1).forEach(function (x) { x.deleted = true; x.updatedAt = now; removed++; });
+  function renderCleanSheet(plan) {
+    var rows = [
+      { k: 'items', t: '资产', u: '条' }, { k: 'gear', t: '装备', u: '件' },
+      { k: 'trips', t: '行程', u: '个' }, { k: 'tripGear', t: '行程装备', u: '条' },
+      { k: 'usage', t: '使用记录', u: '条' }, { k: 'templates', t: '模板', u: '个' }
+    ];
+    var html = '<div class="clean-row head"><span>类别</span><span class="num">现有</span><span>本次处理</span></div>';
+    rows.forEach(function (r) {
+      html += '<div class="clean-row"><b>' + r.t + '</b>' +
+        '<span class="num">' + plan.totals[r.k] + ' <small>' + r.u + '</small></span>' +
+        '<span class="act">' + cleanActionText(plan, r.k) + '</span></div>';
     });
-    /* 失效记录用「软删除」：它们会同步到云端，直接抹掉会被下次同步拉回来 */
-    orphanUsage.forEach(function (u) { u.deleted = true; u.updatedAt = now; });
-    if (demoCount) {
-      DB.items = DB.items.filter(function (x) { return !x.demo; });
-      DB.gear = (DB.gear || []).filter(function (x) { return !x.demo; });
-      DB.usage = (DB.usage || []).filter(function (x) { return !x.demo; });
+    var box = $('#clean-table');
+    if (box) box.innerHTML = html;
+    var sub = $('#clean-summary');
+    if (sub) sub.textContent = '本应用没有回收站。请确认以下清理范围：';
+    var unit = $('#clean-unit-note');
+    if (unit) {
+      unit.textContent = '现有数量按未删除记录计：资产/行程装备/使用记录为条，装备为件，行程/模板为个。解绑数量是引用数；模板行括号内是涉及的模板数。';
+    }
+    var note = $('#clean-note');
+    if (note) {
+      note.textContent = '重复项会被软删除：界面不再显示，但记录仍在本机，并会同步到其他设备。示例数据会被物理删除：本应用内无法恢复。需要留底，请先到「我的 → 导出备份」；导出的是外部文件，需要手动合并导入，不是应用内回滚或恢复功能。';
+    }
+  }
+
+  var cleanupPlan = null;
+
+  function systemTemplateConflictText(plan) {
+    var list = (plan.systemConflict || []).map(function (r) {
+      return '「' + (r.tpl.name || '未命名系统模板') + '」' + r.items.length + ' 处引用';
+    }).join('、');
+    return '清理已中止，数据未改动：系统模板 ' + list +
+      ' 引用了将被物理删除的示例资产或装备。系统模板只读，请先移除这些引用或改用用户模板，再执行清理。';
+  }
+
+  function openCleanSheet() {
+    var plan = buildCleanupPlan();
+    if (plan.blockedBySystemTemplates) {
+      cleanupPlan = null;
+      var blockMsg = systemTemplateConflictText(plan);
+      if (window.alert) window.alert(blockMsg); else toast(blockMsg);
+      return;
+    }
+    if (!plan.hasAction) {
+      toast('没有发现重复物品、示例数据或失效记录');
+      return;
+    }
+    cleanupPlan = plan;
+    renderCleanSheet(plan);
+    openSheet('#clean-sheet');
+    setTimeout(function () {
+      var btn = $('#btn-clean-cancel');
+      if (btn) btn.focus();
+    }, 60);
+  }
+
+  function confirmCleanSheet() {
+    if (!cleanupPlan) return;
+    var fresh = buildCleanupPlan();
+    if (fresh.blockedBySystemTemplates) {
+      cleanupPlan = null;
+      closeSheet('#clean-sheet');
+      var blockMsg = systemTemplateConflictText(fresh);
+      if (window.alert) window.alert(blockMsg); else toast(blockMsg);
+      return;
+    }
+    if (!fresh.hasAction) {
+      cleanupPlan = null;
+      closeSheet('#clean-sheet');
+      toast('没有发现重复物品、示例数据或失效记录');
+      return;
+    }
+    if (cleanupPlanSignature(fresh) !== cleanupPlanSignature(cleanupPlan)) {
+      cleanupPlan = fresh;
+      renderCleanSheet(fresh);
+      toast('数据有变化，已更新清理数量，请再确认');
+      return;
     }
 
+    var plan = fresh;
+    applyCleanupPlan(plan);
+    cleanupPlan = null;
+    closeSheet('#clean-sheet');
+    renderAssets(); renderGear(); renderTrips(); renderStats(); renderUsage(); renderTemplates();
+
+    var parts = [];
+    if (plan.dupItems.length) parts.push('重复 ' + plan.dupItems.length + ' 条');
+    var demoTotal = plan.demo.items.length + plan.demo.gear.length + plan.demo.usage.length;
+    if (demoTotal) parts.push('示例 ' + demoTotal + ' 条');
+    if (plan.orphanUsage.length) parts.push('失效记录 ' + plan.orphanUsage.length + ' 条');
+    var refTotal = plan.demo.refItems.length + plan.demo.refTemplateItems + plan.demo.refTripGear.length;
+    if (refTotal) parts.push('解绑引用 ' + refTotal + ' 处');
+    toastIfSaved('已清理：' + parts.join('，'));
+  }
+
+  function applyCleanupPlan(plan) {
+    if (plan.blockedBySystemTemplates) return false;
+    var now = Date.now();
+    applyDemoCleanup(DB, plan.demo);
+    plan.dupItems.forEach(function (x) { x.deleted = true; x.updatedAt = now; });
+    plan.orphanUsage.forEach(function (u) { u.deleted = true; u.updatedAt = now; });
     saveAll();
-    renderAssets(); renderGear(); renderTrips(); renderStats();
-    toast('已清理：重复 ' + removed + ' 条' +
-      (demoCount ? '，示例 ' + demoCount + ' 条' : '') +
-      (orphanUsage.length ? '，失效使用记录 ' + orphanUsage.length + ' 条' : ''));
+    return true;
+  }
+
+  /* F-01：导入时只补缺失/无效的 updatedAt，保留已有合法值。
+     合法值包括正数时间戳和纯数字字符串；不修改记录的其他字段。 */
+  function fillImportedUpdatedAt(rec, fallback) {
+    if (!rec || typeof rec !== 'object') return;
+    var v = rec.updatedAt;
+    if (typeof v === 'number' && isFinite(v) && v > 0) return;
+    if (typeof v === 'string' && /^\d+$/.test(v) && Number(v) > 0) return;
+    rec.updatedAt = fallback || Date.now();
   }
 
   function importBackup(file) {
-    var reader = new FileReader();
-    reader.onload = function () {
-      var data;
-      try { data = JSON.parse(String(reader.result || '')); } catch (e) {
-        toast('文件格式不对，不是备份文件');
-        return;
-      }
-      if (!data || (!Array.isArray(data.items) && !Array.isArray(data.gear))) {
-        toast('文件里没有台账数据');
-        return;
-      }
-      if (!confirm('导入备份会和当前数据合并，同一条记录以更新时间新的为准。继续吗？')) return;
-
-      var items = (data.items || []).filter(function (x) { return x && typeof x === 'object'; });
-      var gear = (data.gear || []).filter(function (x) { return x && typeof x === 'object'; });
-      var trips = (data.trips || []).filter(function (x) { return x && typeof x === 'object'; });
-      var tripGear = (data.tripGear || []).filter(function (x) { return x && typeof x === 'object'; });
-      var usage = (data.usage || []).filter(function (x) { return x && typeof x === 'object'; });
-      var templates = (data.templates || []).filter(function (x) { return x && typeof x === 'object'; });
-      items.forEach(function (x) {
-        if (!x.id) x.id = uid();
-        if (!Array.isArray(x.useLog)) x.useLog = [];
-      });
-      gear.forEach(function (x) {
-        if (!x.id) x.id = newGearId();
-        if (!Array.isArray(x.tags)) x.tags = [];
-        if (!Array.isArray(x.specs)) x.specs = [];
-        if (!Array.isArray(x.perf)) x.perf = [];
-      });
-      trips.forEach(function (x) { if (!x.id) x.id = uid(); });
-      tripGear.forEach(function (x) { if (!x.id) x.id = uid(); });
-      usage.forEach(function (x) { if (!x.id) x.id = uid(); });
-      templates.forEach(function (x) { if (!x.id) x.id = uid(); });
-
-      /* 同一件东西已经在你台账里了，就不再重复加一条：
-         备份是按 id 合并的，而外部系统导出的数据 id 全是新的，同一件物品会变成两条。
-         用「名称 + 实付总额」判断（总额 = 价格×数量+附加），避免单价×数量的拆法不同导致漏判；
-         id 已存在的老记录不参与判断，保证正常「恢复备份」还能更新原记录 */
-      var localIds = {};
-      var existingKeys = {};
-      DB.items.forEach(function (x) {
-        if (!x) return;
-        if (x.id) localIds[x.id] = true;
-        if (x.deleted || x.demo) return;
-        existingKeys[importDedupeKey(x)] = true;
-      });
-      var dupSkipped = 0;
-      items = items.filter(function (x) {
-        var key = importDedupeKey(x);
-        if (!localIds[x.id] && existingKeys[key]) { dupSkipped++; return false; }
-        existingKeys[key] = true;
-        return true;
-      });
-
-      DB.items = mergeById(DB.items, items);
-      DB.gear = mergeById(DB.gear, gear);
-      DB.trips = mergeById(DB.trips, trips);
-      DB.tripGear = mergeById(DB.tripGear, tripGear);
-      DB.usage = mergeById(DB.usage, usage);
-      DB.templates = mergeById(DB.templates, templates);
-
-      /* 导入的数据可能带着台账还没有的分类（例如从别的系统搬过来的「衣服」「汽车」），
-         自动补进分类列表，否则点「新增」时下拉框里选不到这些分类 */
-      var catAdded = 0;
-      items.forEach(function (x) {
-        var c = String(x.cat || '').trim();
-        if (c && CATS.indexOf(c) < 0 && c !== '全部分类') {
-          CATS.push(c);
-          catAdded++;
-        }
-      });
-      if (catAdded) saveCats();
-
-      /* 导入的是你自己的真实数据时，顺手把本机残留的示例数据清掉，
-         避免示例物品和示例使用记录混进真实账目（示例数据本来就不上云，删掉没有损失） */
-      if (items.some(function (x) { return x && !x.demo; })) {
-        DB.items = DB.items.filter(function (x) { return !x.demo; });
-        DB.gear = DB.gear.filter(function (x) { return !x.demo; });
-        DB.usage = (DB.usage || []).filter(function (x) { return !x.demo; });
-      }
-
-      normalizeGearData(DB.gear, DB.items);
-      ensureUsageData();
-      saveAll();
-      renderAssets(); renderGear(); renderTrips(); renderStats();
-      toast('已导入备份：物品 ' + items.length + ' 条' +
-        (dupSkipped ? '，跳过重复 ' + dupSkipped + ' 条' : '') +
-        '，装备 ' + gear.length + ' 件，行程 ' + trips.length + ' 条');
-    };
-    reader.readAsText(file);
+    readImportText(file, function (text) {
+      var plan = buildBackupImportPlan(text, file && file.name ? file.name : 'JSON 备份');
+      if (plan) openImportPreview(plan);
+    });
   }
 
   function openMenu() {
     var cloudBtns = '';
     var syncInfo = '';
     if (window.Cloud && Cloud.enabled()) {
+      var gistMode = !!(Cloud.provider && Cloud.provider() === 'gist');
       syncInfo = '<div class="menu-meta">' +
         (cloudConnected ? '上次同步：' + fmtSyncTime(getLastSync()) : '还没连接云同步') +
+        (gistMode ? '<br>Token 只存本机；断开不会删除远端 Gist；当前不做端到端加密。' : '') +
         '</div>';
       if (cloudConnected) {
         cloudBtns =
@@ -5099,9 +6647,11 @@
     var tripUsage = usageForTrip(t.id);
     var usageHtml = tripUsage.map(function (u) {
       var it = assetById(u.assetId);
+      var hist = it && it.deleted ? ' · 资产已删除' : (!it && u.assetId ? ' · 资产不存在' : '');
       return '<div class="usage-mini">' +
         '<div class="usage-mini-main"><b>' + esc(it ? it.name : (u.assetName || '已删除的资产')) + '</b>' +
-          '<small>' + fmtDate(u.date) + ' · ×' + (u.count || 1) + (u.notes ? ' · ' + esc(u.notes) : '') + '</small></div>' +
+          '<small>' + fmtDate(u.date) + ' · ×' + (u.count || 1) + (u.notes ? ' · ' + esc(u.notes) : '') +
+            hist + '</small></div>' +
         '<button class="text-btn danger" data-usage-del="' + u.id + '">撤销</button>' +
       '</div>';
     }).join('');
@@ -5195,7 +6745,7 @@
     renderTrips();
     renderStats();
     closeSheet('#trip-sheet');
-    toast('行程已开始');
+    toastIfSaved('行程已开始');
   }
 
   function reopenTrip(id) {
@@ -5207,7 +6757,7 @@
     renderTrips();
     renderStats();
     closeSheet('#trip-sheet');
-    toast('已恢复为计划中');
+    toastIfSaved('已恢复为计划中');
   }
 
   function rollbackTripUsage(tripId) {
@@ -5237,7 +6787,7 @@
     renderTrips();
     renderStats();
     openTrip(id);
-    toast('行程已取消');
+    toastIfSaved('行程已取消');
   }
 
   function removeTripGear(id) {
@@ -5256,7 +6806,7 @@
     renderTripDetail();
     renderTrips();
     renderStats();
-    toast('已从清单移除', {
+    toastIfSaved('已从清单移除', {
       action: '撤销',
       onAction: function () {
         g.deleted = false;
@@ -5267,7 +6817,7 @@
         renderTripDetail();
         renderTrips();
         renderStats();
-        toast('已恢复这件装备');
+        toastIfSaved('已恢复这件装备');
       }
     });
   }
@@ -5345,7 +6895,8 @@
         rec = {
           id: uid(), assetId: g.assetId, assetName: asset ? asset.name : (g.assetName || ''),
           tripId: t.id, date: t.endDate || todayStr(), count: inc,
-          source: '行程生成', notes: '', updatedAt: now, deleted: false
+          source: '行程生成', notes: '', updatedAt: now, deleted: false,
+          demo: !!(asset && asset.demo)
         };
         DB.usage.push(rec);
       } else {
@@ -5368,7 +6919,7 @@
     renderTrips();
     renderStats();
     openTrip(t.id);
-    toast('行程已完成，使用记录已生成');
+    toastIfSaved('行程已完成，使用记录已生成');
   }
 
   /* ---------- 手动补录 / 使用记录 ---------- */
@@ -5401,14 +6952,14 @@
       id: uid(), assetId: it.id, assetName: it.name, tripId: null,
       date: d, count: count, source: '手动补录',
       notes: String(f.elements.notes.value || '').trim(),
-      updatedAt: Date.now(), deleted: false
+      updatedAt: Date.now(), deleted: false, demo: !!it.demo
     });
     saveAll();
     closeSheet('#usage-sheet');
     if ($('#detail-sheet').classList.contains('open')) openDetail(it.id);
     renderTrips();
     renderStats();
-    toast('已补录使用记录');
+    toastIfSaved('已补录使用记录');
   }
 
   function quickUse(assetId) {
@@ -5418,14 +6969,14 @@
     var rec = {
       id: uid(), assetId: it.id, assetName: it.name, tripId: null,
       date: todayStr(), count: 1, source: '手动补录', notes: '',
-      updatedAt: Date.now(), deleted: false
+      updatedAt: Date.now(), deleted: false, demo: !!it.demo
     };
     DB.usage.push(rec);
     saveAll();
     renderAssets();
     renderStats();
     if ($('#detail-sheet').classList.contains('open')) openDetail(it.id);
-    toast('已记 1 次使用 · ' + it.name, {
+    toastIfSaved('已记 1 次使用 · ' + it.name, {
       action: '撤销',
       onAction: function () {
         rec.deleted = true;
@@ -5434,7 +6985,7 @@
         renderAssets();
         renderStats();
         if ($('#detail-sheet').classList.contains('open')) openDetail(it.id);
-        toast('已撤销这次使用');
+        toastIfSaved('已撤销这次使用');
       }
     });
   }
@@ -5456,7 +7007,7 @@
     u.updatedAt = now;
     saveAll();
     refreshUsageViews(u.assetId);
-    toast('已撤销这条使用记录', {
+    toastIfSaved('已撤销这条使用记录', {
       action: '恢复',
       onAction: function () {
         var ts = Date.now();
@@ -5468,7 +7019,7 @@
         });
         saveAll();
         refreshUsageViews(u.assetId);
-        toast('已恢复这条记录');
+        toastIfSaved('已恢复这条记录');
       }
     });
   }
@@ -5489,14 +7040,15 @@
     return (DB.items || []).some(function (x) { return x && !x.demo && !x.deleted; });
   }
 
-  /* 使用记录的基础集合：排除删除、示例、资产已删除的记录 */
+  /* 使用记录的基础集合：排除删除、示例、owner 不存在的记录；
+     owner 已软删除的历史 usage 保留，供记录中心展示“资产已删除”。 */
   function usageBaseList() {
     var realMode = hasRealData();
     return (DB.usage || []).filter(function (u) {
       if (!u || u.deleted) return false;
       var owner = u.assetId ? assetById(u.assetId) : null;
       if (realMode && (u.demo || (owner && owner.demo))) return false;
-      if (u.assetId && (!owner || owner.deleted)) return false;
+      if (u.assetId && !owner) return false;
       return true;
     });
   }
@@ -5515,7 +7067,7 @@
     var base = usageBaseList();
     var outN = base.filter(function (u) {
       var owner = u.assetId ? assetById(u.assetId) : null;
-      return owner && isOutdoorItem(owner);
+      return owner && isOutdoorItemIncludingDeleted(owner);
     }).length;
     var scopeBox = $('#usage-scope');
     if (scopeBox) {
@@ -5531,7 +7083,7 @@
     var year = now.getFullYear();
     var list = base.filter(function (u) {
       var owner = u.assetId ? assetById(u.assetId) : null;
-      if (scope === 'outdoor' && (!owner || !isOutdoorItem(owner))) return false;
+      if (scope === 'outdoor' && (!owner || !isOutdoorItemIncludingDeleted(owner))) return false;
       if (state.usageRange === '30' && diffDays(u.date) > 30) return false;
       if (state.usageRange === 'year' && parseDate(u.date) && parseDate(u.date).getFullYear() !== year) return false;
       if (!q) return true;
@@ -5548,16 +7100,18 @@
     if (box) {
       box.innerHTML = list.map(function (u) {
         var it = assetById(u.assetId);
+        var ownerDeleted = !!(it && it.deleted);
         var name = it ? it.name : (u.assetName || '已删除的资产');
         var trip = u.tripId ? (DB.trips || []).find(function (t) { return t.id === u.tripId; }) : null;
         var source = u.source || '手动补录';
-        var nonOutdoor = scope === 'all' && !(it && isOutdoorItem(it));
+        var nonOutdoor = scope === 'all' && !(it && isOutdoorItemIncludingDeleted(it));
         return '<div class="usage-row">' +
           '<div class="usage-date"><b>' + (u.date ? u.date.slice(5) : '—') + '</b><small>' +
             (u.date ? u.date.slice(0, 4) : '') + '</small></div>' +
           '<div class="usage-main"><b>' + esc(name) + '</b>' +
             '<small>' + esc(source) + (trip ? ' · ' + esc(trip.name) : '') +
             (u.notes ? ' · ' + esc(u.notes) : '') +
+            (ownerDeleted ? ' · 资产已删除' : '') +
             (nonOutdoor ? ' · 非户外' : '') + '</small></div>' +
           '<div class="usage-count">×' + (u.count || 1) + '</div>' +
           '<button class="usage-del" type="button" data-usage-del="' + u.id + '">撤销</button>' +
@@ -5579,8 +7133,13 @@
     }
     var sum = $('#usage-summary');
     if (sum) {
+      var historyCount = list.filter(function (u) {
+        var it = assetById(u.assetId);
+        return !!(it && it.deleted);
+      }).length;
       sum.textContent = (scope === 'all' ? '全部记录' : '户外装备') + '：' + list.length +
-        ' 条 · 共 ' + totalCount + ' 次使用';
+        ' 条 · 共 ' + totalCount + ' 次使用' +
+        (historyCount ? ' · 含历史 ' + historyCount + ' 条（不计入资产分析）' : '');
     }
     var dailyCount = (DB.items || []).filter(function (x) {
       return x && !x.deleted && useModeOf(x) === 'daily';
@@ -5718,7 +7277,7 @@
     closeSheet('#tpl-editor-sheet');
     renderTemplates();
     renderTrips();
-    toast(existing ? '模板已更新' : '模板已保存');
+    toastIfSaved(existing ? '模板已更新' : '模板已保存');
   }
 
   function deleteTemplate(id) {
@@ -5731,7 +7290,7 @@
     closeSheet('#tpl-editor-sheet');
     renderTemplates();
     renderTrips();
-    toast('模板已删除');
+    toastIfSaved('模板已删除');
   }
 
   function copySystemTemplate() {
@@ -5753,7 +7312,7 @@
     closeSheet('#tpl-view-sheet');
     renderTemplates();
     openTemplateEditor(copy);
-    toast('已复制，可以改了');
+    toastIfSaved('已复制，可以改了');
   }
 
   /* ---------- 资产选择器 ---------- */
@@ -5840,7 +7399,7 @@
       closeSheet('#picker-sheet');
       renderTripDetail();
       renderTrips();
-      toast('已加入 ' + added + ' 件装备' + (extra ? '，' + extra + ' 件不计入户外分析' : ''));
+      toastIfSaved('已加入 ' + added + ' 件装备' + (extra ? '，' + extra + ' 件不计入户外分析' : ''));
       return;
     }
     ids.forEach(function (id) {
@@ -5888,7 +7447,7 @@
     closeSheet('#trip-confirm-sheet');
     renderTrips();
     renderStats();
-    toast(opts.msg || '行程已删除', {
+    toastIfSaved(opts.msg || '行程已删除', {
       action: '撤销',
       onAction: function () {
         var ts = Date.now();
@@ -5903,7 +7462,7 @@
         saveAll();
         renderTrips();
         renderStats();
-        toast('已恢复行程');
+        toastIfSaved('已恢复行程');
       }
     });
   }
@@ -6360,6 +7919,9 @@
     if (catDel) { deleteCat(catDel.getAttribute('data-cat-del')); return; }
 
     // 我的：数据与分享
+    // OPT-05：清理确认弹层
+    if (el.closest('#btn-clean-run')) { confirmCleanSheet(); return; }
+
     var mineAct = el.closest('[data-mine]');
     if (mineAct) {
       var mact = mineAct.getAttribute('data-mine');
@@ -6367,7 +7929,7 @@
       if (mact === 'backup') exportBackup();
       if (mact === 'restore') pickFile('.json,application/json', importBackup);
       if (mact === 'importCsv') pickFile('.csv,text/csv', importCSV);
-      if (mact === 'dedupe') cleanDuplicates();
+      if (mact === 'dedupe') openCleanSheet();
       if (mact === 'poster') openPoster();
       return;
     }
@@ -6431,6 +7993,8 @@
       if (act === 'sync') { doSync(true); }
       if (act === 'logout') {
         cloudConnected = false;
+        clearConflictItems();
+        refreshMineFoot();
         Cloud.logout().then(function () {
           openSheet('#login-sheet');
           $('#login-err').textContent = '';
@@ -6609,16 +8173,18 @@
     it.deleted = true;
     it.catalogId = null;
     it.updatedAt = Date.now();
-    saveAll(); closeSheet('#detail-sheet'); renderAssets(); renderGear(); renderStats();
-    toast(linkedGear ? '已删除并解绑，装备库资料卡保留' : '已删除', {
+    saveAll(); closeSheet('#detail-sheet'); renderAssets(); renderGear(); renderStats(); renderUsage(); renderTrips();
+    if ($('#trip-sheet').classList.contains('open')) renderTripDetail();
+    toastIfSaved(linkedGear ? '已删除并解绑，装备库资料卡保留' : '已删除', {
       action: '撤销',
       onAction: function () {
         it.deleted = false;
         it.catalogId = prevGearId;
         it.updatedAt = Date.now();
         saveAll();
-        renderAssets(); renderGear(); renderStats();
-        toast('已恢复');
+        renderAssets(); renderGear(); renderStats(); renderUsage(); renderTrips();
+        if ($('#trip-sheet').classList.contains('open')) renderTripDetail();
+        toastIfSaved('已恢复');
       }
     });
   });
@@ -6823,6 +8389,9 @@
     if (e.key === 'Enter') { e.preventDefault(); addCat(); }
   });
 
+  if ($('#btn-import-run')) $('#btn-import-run').addEventListener('click', function () { confirmImportPlan(); });
+  if ($('#btn-import-cancel')) $('#btn-import-cancel').addEventListener('click', function () { cancelImportPlan(); });
+
   // 登录
   if ($('#login-btn')) {
     $('#login-btn').addEventListener('click', function () {
@@ -6838,6 +8407,7 @@
           err.textContent = '';
           $('#login-email').value = '';
           cloudConnected = true;
+          refreshMineFoot();
           closeSheet('#login-sheet');
           toast('已连接，开始同步');
           doSync(false);
@@ -6853,6 +8423,7 @@
         err.textContent = '';
         $('#login-pwd').value = '';
         cloudConnected = true;
+        refreshMineFoot();
         closeSheet('#login-sheet');
         toast('已登录');
         doSync(false);
@@ -6906,6 +8477,18 @@
   renderTrips();
   renderStats();
   setupCloud();
+  if (importRecoveryMode) {
+    applyImportSyncHold();
+    showImportRecoveryBanner('恢复模式：只读', '上次导入未完成，同步已暂停。请先导出备份，再重新导入完整备份。');
+  }
+
+  /* OPT-06B：刷新前保存失败过，提示一次；页面数据已回到上次持久化版本。 */
+  if (pendingSaveNotice) {
+    try { sessionStorage.removeItem(LS_SAVE_PENDING); } catch (e) {}
+    setTimeout(function () {
+      toast('上次修改未保存，已恢复上次保存的数据');
+    }, 120);
+  }
 
   // 深链接：?tab=gear / ?detail=s1 / ?gear=g1 / ?edit=1
   try {
