@@ -684,8 +684,9 @@
         <label class="row"><span>返回日期</span><input type="date" name="endDate" required></label>
         <label class="row"><span>行程类型</span><select name="type" id="trip-type"></select></label>
         <label class="row"><span>状态</span><select name="status" id="trip-status"></select></label>
-        <label class="row"><span>同行人数</span><input type="number" name="companions" min="0" step="1" inputmode="numeric" placeholder="选填"></label>
+        <label class="row" id="trip-companions-row"><span>同行人数</span><input type="number" name="companions" min="0" step="1" inputmode="numeric" placeholder="选填"></label>
       </div>
+      <p class="form-tip hidden" id="trip-v2-note">成员保存后可在行程详情里添加和管理。</p>
 
       <div class="form-section">路线与天气</div>
       <div class="form-card">
@@ -694,8 +695,8 @@
         <label class="row"><span>天气</span><input name="weather" placeholder="选填，例如：多云 8–15℃"></label>
       </div>
 
-      <div class="form-section">费用</div>
-      <div class="form-card">
+      <div class="form-section" id="trip-cost-section">费用</div>
+      <div class="form-card" id="trip-cost-card">
         <label class="row"><span>交通方式</span><input name="transport" placeholder="选填，例如：高铁+包车"></label>
         <label class="row"><span>交通花费</span><input type="number" name="transportCost" min="0" step="0.01" inputmode="decimal" placeholder="0"></label>
         <label class="row"><span>住宿方式</span><input name="lodging" placeholder="选填，例如：帐篷 / 客栈"></label>
@@ -717,6 +718,115 @@
 
       <div class="dock">
         <button type="submit" class="btn-main">保存行程</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ================= 成员添加/编辑 ================= -->
+<div class="sheet" id="trip-member-sheet">
+  <div class="sheet-panel sheet-mid">
+    <div class="sheet-head">
+      <button class="icon-btn" data-close>‹</button>
+      <strong id="trip-member-title">添加同行者</strong>
+      <span style="width:44px"></span>
+    </div>
+    <form class="sheet-scroll" id="member-form" autocomplete="off">
+      <div class="form-card" style="margin-top:14px">
+        <label class="row"><span>姓名</span><input name="name" required maxlength="20" placeholder="例如：阿杰"></label>
+      </div>
+      <p class="form-tip">改名不会改变已有费用/装备的归属；被引用的成员不能删除。</p>
+      <div class="dock">
+        <button type="submit" class="btn-main">保存成员</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ================= 成员删除被阻止 ================= -->
+<div class="sheet" id="trip-member-block-sheet">
+  <div class="sheet-panel sheet-mid">
+    <div class="sheet-head">
+      <button class="icon-btn" data-close>‹</button>
+      <strong>成员被引用</strong>
+      <span style="width:44px"></span>
+    </div>
+    <div class="sheet-scroll">
+      <div class="gdelete-wrap">
+        <p class="gdelete-title" id="trip-member-block-title"></p>
+        <div id="trip-member-block-list"></div>
+        <p class="gdelete-sub">先把这些费用/装备改派给其他成员，或删除它们，再删成员。</p>
+      </div>
+    </div>
+    <div class="dock">
+      <button class="btn-main ghost" data-close>知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 费用新增/编辑 ================= -->
+<div class="sheet" id="trip-expense-sheet">
+  <div class="sheet-panel">
+    <div class="sheet-head">
+      <button class="icon-btn" data-close>‹</button>
+      <strong id="trip-expense-title">记一笔</strong>
+      <span style="width:44px"></span>
+    </div>
+    <form class="sheet-scroll" id="expense-form" autocomplete="off">
+      <div class="form-section">费用信息</div>
+      <div class="form-card">
+        <label class="row"><span>名称</span><input name="title" required maxlength="40" placeholder="例如：高铁票"></label>
+        <label class="row"><span>类别</span><select name="cat" id="expense-cat"></select></label>
+        <label class="row hidden" id="expense-sub-row"><span>交通子类</span><select name="sub" id="expense-sub"></select></label>
+        <label class="row"><span>实际金额</span><input type="number" name="amount" id="expense-amount" min="0" step="0.01" inputmode="decimal" placeholder="0.00"></label>
+      </div>
+
+      <div class="form-section">承担方式</div>
+      <div class="form-card expense-mode-card">
+        <label class="expense-mode-opt"><input type="radio" name="mode" value="personal"> 个人承担</label>
+        <label class="expense-mode-opt"><input type="radio" name="mode" value="sharedMembers"> 指定人员均摊</label>
+        <label class="expense-mode-opt"><input type="radio" name="mode" value="actual"> 按人员实际金额</label>
+        <label class="expense-mode-opt"><input type="radio" name="mode" value="custom"> 自定义分摊</label>
+      </div>
+      <div id="expense-mode-body"></div>
+
+      <div class="form-section">其他</div>
+      <div class="form-card">
+        <label class="row"><span>付款人</span><select name="payerId" id="expense-payer"></select></label>
+        <label class="row col"><span>备注</span><textarea name="notes" rows="2" placeholder="选填"></textarea></label>
+      </div>
+
+      <div id="expense-preview" class="expense-preview"></div>
+
+      <div class="dock">
+        <div class="expense-delete-row hidden" id="expense-delete-row">
+          <button type="button" class="text-btn danger" id="expense-delete">删除这笔</button>
+        </div>
+        <button type="submit" class="btn-main" id="expense-save">保存费用</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ================= 装备承担方式 ================= -->
+<div class="sheet" id="trip-gear-cost-sheet">
+  <div class="sheet-panel sheet-mid">
+    <div class="sheet-head">
+      <button class="icon-btn" data-close>‹</button>
+      <strong id="gear-cost-title">修改承担方式</strong>
+      <span style="width:44px"></span>
+    </div>
+    <form class="sheet-scroll" id="gear-cost-form" autocomplete="off">
+      <div class="form-section">承担方式</div>
+      <div class="form-card expense-mode-card">
+        <label class="expense-mode-opt"><input type="radio" name="costMode" value="personal"> 个人承担</label>
+        <label class="expense-mode-opt"><input type="radio" name="costMode" value="shared"> 共同承担</label>
+        <label class="expense-mode-opt"><input type="radio" name="costMode" value="none"> 不计成本</label>
+      </div>
+      <div id="gear-cost-mode-body"></div>
+      <div id="gear-cost-preview" class="expense-preview"></div>
+      <div class="dock">
+        <button type="submit" class="btn-main" id="gear-cost-save">保存承担方式</button>
       </div>
     </form>
   </div>
@@ -865,6 +975,25 @@
   </div>
 </div>
 
+<!-- ================= 异常费用修复 ================= -->
+<div class="sheet" id="expense-repair-sheet">
+  <div class="sheet-panel sheet-mid">
+    <div class="sheet-head">
+      <button class="icon-btn" data-close>‹</button>
+      <strong id="expense-repair-title">修复异常费用</strong>
+      <span style="width:44px"></span>
+    </div>
+    <form class="sheet-scroll" id="expense-repair-form" autocomplete="off">
+      <div id="expense-repair-summary"></div>
+      <div id="expense-repair-body"></div>
+      <div id="expense-repair-preview" class="expense-preview"></div>
+      <div class="dock">
+        <button type="submit" class="btn-main" id="expense-repair-save">修复并保存</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- ================= 删除行程 ================= -->
 <div class="sheet" id="trip-delete-sheet">
   <div class="sheet-panel sheet-mid">
@@ -963,7 +1092,7 @@
 <script src="cloud.js?v=27"></script>
 <script src="icons.js?v=24"></script>
 <script src="icons3d.js?v=24"></script>
-<script src="app.js?v=55"></script>
+<script src="app.js?v=56"></script>
 <script>
 if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
   window.addEventListener('load', function () {

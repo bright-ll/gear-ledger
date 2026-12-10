@@ -1934,6 +1934,12 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
 .trip-gear-side{flex:none;text-align:right}
 .trip-gear-side b{display:block;font-size:12.5px;font-weight:800;font-variant-numeric:tabular-nums}
 .trip-gear-side small{display:block;font-size:9.5px;color:var(--muted);margin-top:2px}
+.trip-gear-cost{display:block;margin-top:4px;font-size:10.5px;color:var(--sub);line-height:1.5;font-variant-numeric:tabular-nums}
+.trip-gear-cost.warn{color:var(--red)}
+.trip-gear-edit{
+  flex:none;align-self:center;padding:5px 8px;border-radius:7px;
+  background:var(--blue-soft);color:var(--blue);font-size:11px;font-weight:700;
+}
 .trip-gear-x{
   width:26px;height:26px;flex:none;border-radius:50%;color:var(--muted);
   font-size:18px;line-height:1;display:grid;place-items:center;
@@ -1958,9 +1964,91 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
 .trip-cost-row.total{margin-top:2px;padding-top:11px;border-top:1px dashed var(--line);font-size:13.5px}
 .trip-cost-row.total b{color:var(--blue);font-size:16px}
 .trip-cost-note{margin:8px 0 0;font-size:10.5px;color:var(--muted);line-height:1.6}
+/* 阶段3 B2-1：费用只读清单 */
+.trip-expense-list{margin-top:4px}
+.trip-expense-row{display:flex;align-items:flex-start;gap:10px;padding:10px 0;border-bottom:1px solid var(--line2)}
+.trip-expense-row:last-child{border-bottom:0}
+.trip-expense-main{flex:1;min-width:0}
+.trip-expense-title{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:13px;font-weight:700;color:var(--text);line-height:1.4}
+.trip-expense-cat{flex:none;font-size:9.5px;font-weight:700;padding:2px 6px;border-radius:999px;background:var(--blue-soft);color:var(--blue)}
+.trip-expense-badge{flex:none;font-size:9px;font-weight:700;padding:2px 6px;border-radius:999px;background:var(--card2);color:var(--muted)}
+.trip-expense-badge.invalid{background:var(--red-soft);color:var(--red)}
+.trip-expense-meta{margin-top:3px;font-size:10.5px;color:var(--muted);line-height:1.55}
+.trip-expense-reason{margin-top:4px;font-size:10.5px;color:var(--red);line-height:1.55}
+.trip-expense-reason.warn{color:var(--sub)}
+.trip-expense-amount{flex:none;text-align:right;font-size:12.5px;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
+.trip-expense-amount.invalid{color:var(--red)}
+.trip-expense-edit{
+  width:26px;height:26px;flex:none;align-self:center;border-radius:50%;
+  color:var(--muted);font-size:20px;line-height:1;display:grid;place-items:center;
+}
+/* 阶段3 B2-2：费用表单 */
+/* 从行程详情打开的嵌套弹层要压在详情层之上 */
+#trip-editor-sheet,#trip-member-sheet,#trip-member-block-sheet,#trip-expense-sheet,#trip-gear-cost-sheet{z-index:70}
+.expense-mode-card{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:12px 14px}
+.expense-mode-opt{
+  display:flex;align-items:center;gap:6px;padding:9px 10px;border-radius:9px;
+  background:var(--card2);font-size:12.5px;color:var(--text);line-height:1.35;
+}
+.expense-mode-opt input{accent-color:var(--blue);flex:none}
+.expense-shared-tools{display:flex;justify-content:flex-end;gap:8px;padding:8px 18px 0}
+.expense-member-list{display:flex;flex-direction:column}
+.expense-member-check{
+  display:flex;align-items:center;gap:8px;padding:12px 18px;
+  border-bottom:1px solid var(--line2);font-size:14px;color:var(--text);
+}
+.expense-member-check:last-child{border-bottom:0}
+.expense-member-check input{accent-color:var(--blue);flex:none}
+.expense-custom-type{
+  display:flex;gap:14px;padding:12px 18px;border-bottom:1px solid var(--line2);
+  font-size:12.5px;color:var(--sub);
+}
+.expense-custom-type label{display:flex;align-items:center;gap:5px}
+.expense-custom-type input{accent-color:var(--blue)}
+.expense-preview{
+  margin:12px 14px 0;padding:12px 14px;border-radius:12px;
+  background:var(--card2);font-size:12px;line-height:1.6;color:var(--sub);
+}
+.expense-preview-head{display:flex;align-items:center;justify-content:space-between;gap:12px;font-weight:700;color:var(--text)}
+.expense-preview-head b{color:var(--blue);font-size:15px;font-variant-numeric:tabular-nums}
+.expense-preview-list{margin-top:5px;word-break:break-word}
+.expense-preview-diff{margin-top:5px;font-size:11px;color:var(--muted)}
+.expense-preview-errors{margin-top:6px;font-size:11px;color:var(--red);line-height:1.55}
+.expense-delete-row{display:flex;justify-content:center;padding:0 14px 8px}
+.expense-delete-row .text-btn{font-size:13px}
 .trip-text{margin:6px 0 0;font-size:12.5px;color:var(--sub);line-height:1.7;white-space:pre-wrap}
 .trip-detail-dock{display:flex;gap:9px}
 .trip-detail-dock .btn-main{flex:1;padding:14px 10px;font-size:15px}
+
+/* 阶段3 B1：v2 成员 */
+.trip-members{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.member-chip{
+  display:flex;align-items:center;gap:5px;padding:6px 8px 6px 10px;
+  border-radius:999px;background:var(--card2);border:1px solid var(--line);
+  font-size:12px;color:var(--text);
+}
+.member-chip.self{background:var(--blue-soft);border-color:transparent;color:var(--blue);font-weight:700}
+.member-name{max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.member-op{
+  width:18px;height:18px;border-radius:50%;border:0;background:transparent;
+  color:var(--muted);font-size:13px;line-height:1;display:grid;place-items:center;
+}
+.member-op.danger{color:var(--red)}
+.member-add{
+  padding:6px 12px;border-radius:999px;border:1px dashed var(--line);
+  background:transparent;color:var(--blue);font-size:12px;font-weight:700;
+}
+.member-block-row{
+  padding:10px 12px;margin-bottom:8px;border-radius:9px;background:var(--card2);
+  font-size:12.5px;color:var(--sub);line-height:1.5;
+}
+.member-block-row b{color:var(--text)}
+.member-block-type{font-size:10px;color:var(--muted);margin-left:5px}
+.trip-readonly{
+  margin:14px;padding:14px;border-radius:12px;background:var(--card2);
+  font-size:12.5px;color:var(--sub);line-height:1.65;
+}
+.trip-readonly b{color:var(--red)}
 
 /* 使用记录 */
 .usage-row{
@@ -2254,8 +2342,8 @@ body.sort-dragging .g-text{transition:none}
 #picker-sheet{z-index:66}
 #trip-confirm-sheet,
 #trip-delete-sheet,
-#gdelete-sheet,
-#discard-sheet{z-index:70}
+#gdelete-sheet{z-index:70}
+#discard-sheet{z-index:80}
 
 /* 分析二级页：各面板点进去看完整排行 */
 .panel[data-stats-detail]{cursor:pointer}

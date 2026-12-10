@@ -24,6 +24,15 @@
   var LS_USAGE_SCOPE = 'gear-ledger-usage-scope';
   var LS_CUR = 'gearLedger.cur';
   var LS_THEME = 'gearLedger.theme';
+  /* 阶段2：v2 数据模型版本标记，独立 key，不进入六类同步数据。 */
+  var LS_DATA_MODEL = 'gearLedger.dataModelVersion';
+  var DATA_MODEL_SUPPORTED = 2;
+  var dataModelWarned = false;
+  var stage3V2WriteWarned = false;
+  /* 阶段3 B1：真实 8765 不设置该全局，新建仍走 v1；隔离测试在 app.js 前注入 true */
+  var STAGE3_V2_CREATE = glStage3CanCreateV2(
+    typeof window !== 'undefined' ? window.__GL_STAGE3_V2_CREATE__ : undefined
+  );
   /* OPT-06B：本地保存失败状态。savePending 用 sessionStorage，刷新后只提示一次；
      不写入业务数据，不参与同步。 */
   var LS_SAVE_PENDING = 'gearLedger.savePending';
@@ -114,7 +123,10 @@
   var TRIP_STATUS_CLASS = {
     '计划中': 'plan', '进行中': 'doing', '已完成': 'done', '已取消': 'cancel'
   };
+  var EXPENSE_CATS = ['交通', '住宿', '餐饮', '其他'];
+  var EXPENSE_SUBS = ['地铁', '公交', '高铁', '火车', '飞机', '自驾', '出租车', '网约车', '拼车', '过路费', '停车费', '其他'];
   var LS_TPL_SEED = 'gearLedger.tplSeeded';
+  var LS_TRIP_SEED = 'gearLedger.tripSeeded';
   /* 装备库分类：固定 8 类，界面不提供增删入口，不从 storage 读取 */
   var GEAR_CATS = ['背负', '穿着', '鞋袜', '睡眠', '饮食', '行进', '安全', '数码'];
   var GEAR_CAT_ICON = {
@@ -539,8 +551,38 @@
     return { localOk: true, syncOk: baselineOk };
   }
 
+  /* 阶段2：数据模型版本只读保护与标记 */
+  function dataModelTooNew() {
+    try { return Number(localStorage.getItem(LS_DATA_MODEL) || 0) > DATA_MODEL_SUPPORTED; }
+    catch (e) { return false; }
+  }
+
+  function syncDataModelMarker() {
+    if (!STAGE3_V2_CREATE) return;
+    try {
+      if (glStage3HasV2(DB.trips)) {
+        localStorage.setItem(LS_DATA_MODEL, '2');
+      }
+    } catch (e) {}
+  }
+
   function saveAll() {
     if (importRecoveryMode || importRecoveryUnsafe || importSyncHeld) return false;
+    /* 阶段3真实环境：本机一旦存在 v2 数据，整体禁止持久化，避免任何 v2 写入 */
+    if (!STAGE3_V2_CREATE && glStage3HasV2(DB.trips)) {
+      if (!stage3V2WriteWarned) {
+        stage3V2WriteWarned = true;
+        try { toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作'); } catch (e) {}
+      }
+      return false;
+    }
+    if (dataModelTooNew()) {
+      if (!dataModelWarned) {
+        dataModelWarned = true;
+        try { toast('本机数据来自更新版本，已进入只读保护；请升级客户端后再保存'); } catch (e) {}
+      }
+      return false;
+    }
     usageCountCache = null;
     usageRealCountCache = null;
     try {
@@ -556,6 +598,7 @@
       markLocalSaveFailure(e);
       return false;
     }
+    syncDataModelMarker();
     finishLocalSaveSuccess();
     return true;
   }
@@ -813,6 +856,116 @@
   }
   if (!importRecoveryMode && ensureTemplates()) { invalidateSyncBaseline('migration'); saveAll(); }
 
+  /* ---------- 示例行程（演示用，demo 不参与同步） ---------- */
+  /* 只在从没有生成过、且本机一条行程都没有时生成 6 条示例；
+     已经记过行程的用户不会被塞入假数据。想撤掉：删掉本段代码即可。 */
+  function seedTripPlans() {
+    var t = todayStr();
+    function mk(o) {
+      return {
+        id: o.id, name: o.name, type: o.type,
+        startDate: addDays(t, o.from), endDate: addDays(t, o.to),
+        location: o.location || '', route: o.route || '',
+        weather: o.weather || '', transport: o.transport || '',
+        transportCost: o.transportCost || 0,
+        lodging: o.lodging || '', lodgingCost: o.lodgingCost || 0,
+        otherCost: o.otherCost || 0, companions: o.companions || 0,
+        notes: '示例行程，可直接删除。' + (o.notes ? ' ' + o.notes : ''),
+        status: o.status, gear: o.gear || [], unused: o.unused || []
+      };
+    }
+    return [
+      mk({ id: 'tdemo_1', name: '徽杭古道三日穿越', type: '多日穿越', from: -74, to: -71,
+        location: '安徽绩溪', route: '鱼川 → 江南第一关 → 蓝天凹 → 浙基田',
+        weather: '多云 12℃', transport: '高铁 + 包车', transportCost: 320,
+        lodging: '农家客栈', lodgingCost: 180, otherCost: 60, companions: 3,
+        status: '已完成', notes: '第二天爬升最多，早点出发。',
+        gear: ['背包', '帐篷', '睡袋', '头灯', '徒步鞋', '冲锋衣', '袜子', '雨衣'],
+        unused: ['帐篷'] }),
+      mk({ id: 'tdemo_2', name: '天目山重装露营', type: '重装露营', from: -38, to: -37,
+        location: '浙江临安', route: '西天目山 → 大树王 → 营地过夜',
+        weather: '晴 8℃', transport: '自驾', transportCost: 260,
+        lodging: '营地费', lodgingCost: 80, otherCost: 120, companions: 2,
+        status: '已完成', notes: '夜里降到 0℃，睡袋够用。',
+        gear: ['背包', '帐篷', '睡袋', '头灯', '徒步鞋', '冲锋衣', '袜子', '羽绒服', '充电宝'] }),
+      mk({ id: 'tdemo_3', name: '莫干山冬季拉练', type: '重装露营', from: -1, to: 1,
+        location: '浙江湖州', route: '庾村 → 芦花荡 → 塔山营地',
+        weather: '小雨 6℃', transport: '自驾', transportCost: 180,
+        lodging: '营地费', lodgingCost: 60, otherCost: 90, companions: 2,
+        status: '进行中', notes: '',
+        gear: ['背包', '帐篷', '睡袋', '头灯', '徒步鞋', '冲锋衣', '羽绒服'] }),
+      mk({ id: 'tdemo_4', name: '西湖群山单日轻装', type: '轻装一日', from: 6, to: 6,
+        location: '浙江杭州', route: '九溪 → 十里琅珰 → 龙井',
+        weather: '晴 10℃', transport: '公交 + 步行', transportCost: 12,
+        otherCost: 40, companions: 1,
+        status: '计划中', notes: '',
+        gear: ['背包', '徒步鞋', '冲锋衣', '雨衣', '充电宝', '头灯'] }),
+      mk({ id: 'tdemo_5', name: '四姑娘山大峰', type: '雪山', from: 18, to: 21,
+        location: '四川小金', route: '日隆 → 大本营 → 冲顶 → 下撤',
+        weather: '晴 -5℃', transport: '包车', transportCost: 800,
+        lodging: '大本营通铺', lodgingCost: 300, otherCost: 1200, companions: 4,
+        status: '计划中', notes: '看天气定冲顶日。',
+        gear: ['背包', '羽绒服', '冲锋衣', '冰爪', '手套', '头灯', '登山杖', '速干衣', '睡袋'] }),
+      mk({ id: 'tdemo_6', name: '环湖骑行', type: '城市周边', from: -20, to: -20,
+        location: '浙江嘉兴', route: '南湖环线 40 公里',
+        weather: '阴 15℃', transport: '骑车', otherCost: 0, companions: 1,
+        status: '已取消', notes: '下雨改期。',
+        gear: ['背包', '充电宝', '雨衣'] })
+    ];
+  }
+
+  function ensureDemoTrips() {
+    if (importRecoveryMode) return false;
+    try { if (localStorage.getItem(LS_TRIP_SEED) === '1') return false; } catch (e) {}
+    try { localStorage.setItem(LS_TRIP_SEED, '1'); } catch (e) {}
+    if ((DB.trips || []).some(function (x) { return x && !x.deleted; })) return false;
+
+    var now = Date.now();
+    var added = 0;
+    seedTripPlans().forEach(function (p) {
+      DB.trips.push({
+        id: p.id, name: p.name, type: p.type,
+        startDate: p.startDate, endDate: p.endDate,
+        location: p.location, route: p.route, weather: p.weather,
+        transport: p.transport, transportCost: p.transportCost,
+        lodging: p.lodging, lodgingCost: p.lodgingCost, otherCost: p.otherCost,
+        companions: p.companions, notes: p.notes, status: p.status,
+        templateMisses: [], templateAdded: 0,
+        createdAt: now, updatedAt: now, deleted: false, demo: true
+      });
+      added++;
+      var seen = {};
+      (p.gear || []).forEach(function (name) {
+        var asset = templateResolveAsset({ name: name });
+        if (!asset || seen[asset.id]) return;
+        seen[asset.id] = true;
+        var done = p.status === '已完成';
+        var used = done && (p.unused || []).indexOf(name) < 0;
+        DB.tripGear.push({
+          id: 'tg_' + p.id + '_' + asset.id,
+          tripId: p.id, assetId: asset.id, assetName: asset.name,
+          source: '手动添加', planned: true,
+          actualCarry: done ? true : null,
+          actualUse: done ? used : null,
+          useIncrement: 1, notes: '', updatedAt: now, deleted: false, demo: true
+        });
+        if (used) {
+          DB.usage.push({
+            id: 'ud_' + p.id + '_' + asset.id,
+            assetId: asset.id, assetName: asset.name, tripId: p.id,
+            date: p.endDate, count: 1, source: '行程生成',
+            notes: '', updatedAt: now, deleted: false, demo: true
+          });
+        }
+      });
+    });
+    if (added) saveAll();
+    return added > 0;
+  }
+  if (!importRecoveryMode) {
+    try { ensureDemoTrips(); } catch (e) { /* 示例数据失败不影响主流程 */ }
+  }
+
   /* ---------- 旧数据迁移：baseCount / useLog → 使用记录 ---------- */
   function normalizeUsageRecord(u) {
     if (!u || typeof u !== 'object') return null;
@@ -838,8 +991,20 @@
     if (!Array.isArray(db.tripGear)) db.tripGear = [];
     if (!Array.isArray(db.usage)) db.usage = [];
     if (!Array.isArray(db.templates)) db.templates = [];
+    /* 未知模型行程保持原样；真实环境 v2 数据只读，不归一化、不降级 */
+    var stage3V2Writes = STAGE3_V2_CREATE;
+    var stage3UnknownTripIds = {};
+    var stage3V2TripIds = {};
+    (db.trips || []).forEach(function (t) {
+      if (!t) return;
+      var m = glStage3TripModel(t.costModel);
+      if (m === 99) stage3UnknownTripIds[t.id] = 1;
+      if (m === 2) stage3V2TripIds[t.id] = 1;
+    });
     var byId = {};
     db.usage = (db.usage || []).map(function (u) {
+      if (u && u.tripId && stage3UnknownTripIds[u.tripId]) return u;
+      if (!stage3V2Writes && u && u.tripId && stage3V2TripIds[u.tripId]) return u;
       var n = normalizeUsageRecord(u);
       if (n) byId[n.id] = n;
       return n;
@@ -885,6 +1050,8 @@
     });
 
     (db.tripGear || []).forEach(function (g) {
+      if (g && stage3UnknownTripIds[g.tripId]) return;
+      if (!stage3V2Writes && g && stage3V2TripIds[g.tripId]) return;
       if (!g.id) g.id = uid();
       g.tripId = g.tripId || '';
       g.assetId = g.assetId || '';
@@ -899,6 +1066,8 @@
       g.deleted = !!g.deleted;
     });
     (db.trips || []).forEach(function (t) {
+      if (t && glStage3TripModel(t.costModel) === 99) return;
+      if (!stage3V2Writes && t && glStage3TripModel(t.costModel) === 2) return;
       if (!t.id) t.id = uid();
       t.name = t.name || '未命名行程';
       t.startDate = t.startDate || todayStr();
@@ -912,11 +1081,32 @@
       t.createdAt = Number(t.createdAt) || now;
       t.updatedAt = Number(t.updatedAt) || now;
       t.deleted = !!t.deleted;
+      /* 阶段2：只对 costModel===2 的行程做结构归一；v1 不补任何 v2 字段 */
+      if (t.costModel === 2) {
+        var v2t = glV2NormalizeTrip(t, { uid: uid, now: now });
+        if (v2t.changed) changed = true;
+      }
+    });
+    /* 阶段2：v2 行程装备的承担方式默认值 */
+    var v2TripMap = {};
+    if (stage3V2Writes) {
+      (db.trips || []).forEach(function (t) {
+        if (t && t.costModel === 2) v2TripMap[t.id] = t;
+      });
+    }
+    (db.tripGear || []).forEach(function (g) {
+      if (!stage3V2Writes) return;
+      var vt = g && v2TripMap[g.tripId];
+      if (!vt) return;
+      var v2g = glV2NormalizeGear(g, vt.members, { uid: uid, now: now });
+      if (v2g.changed) changed = true;
     });
 
     // 约束兜底：同一行程同一资产只保留一条；同一资产同一行程只保留一条使用记录
     var tgSeen = {};
     (db.tripGear || []).forEach(function (g) {
+      if (g && stage3UnknownTripIds[g.tripId]) return;
+      if (!stage3V2Writes && g && stage3V2TripIds[g.tripId]) return;
       if (g.deleted || !g.tripId || !g.assetId) return;
       var key = g.tripId + '|' + g.assetId;
       var old = tgSeen[key];
@@ -930,6 +1120,8 @@
     });
     var usageSeen = {};
     (db.usage || []).forEach(function (u) {
+      if (u && u.tripId && stage3UnknownTripIds[u.tripId]) return;
+      if (!stage3V2Writes && u && u.tripId && stage3V2TripIds[u.tripId]) return;
       if (u.deleted || !u.tripId || !u.assetId) return;
       var key = u.assetId + '|' + u.tripId;
       var old = usageSeen[key];
@@ -1101,6 +1293,10 @@
     tripStatus: '全部',
     tripId: null,
     tripEditingId: null,
+    tripExpenseEditingId: null,
+    tripExpenseDraft: null,
+    tripGearCostEditingId: null,
+    tripGearCostDraft: null,
     usageAssetId: null,
     usageQ: '',
     usageRange: 'all',
@@ -1373,6 +1569,1302 @@
       daily: daily, used: used, unitCost: unitCost, perUse: perUse
     };
   }
+
+  /* =========================================================
+     GL_COST_CORE —— 费用纯计算核心（阶段 1）
+     约束：只做整数分计算；不读 DB、不碰 DOM、不取当前时间、不引用区外变量。
+     自测：node 工具/费用自测.js（截取 BEGIN/END 之间代码在 Node 中执行）
+     ========================================================= */
+  /* GL_COST_CORE_BEGIN */
+  var GL_MAX_AMOUNT_CENTS = 99999999999;   /* ¥999,999,999.99 */
+  var GL_EXPENSE_MODES = ['personal', 'sharedMembers', 'actual', 'custom'];
+
+  function glModeValid(mode) {
+    for (var i = 0; i < GL_EXPENSE_MODES.length; i++) {
+      if (GL_EXPENSE_MODES[i] === mode) return true;
+    }
+    return false;
+  }
+
+  /* 元 → 分：只用于表单输入；读取已存金额用 glIsCents，不得再乘 100 */
+  function glYuanToCents(v) {
+    var n = Number(v);
+    if (!isFinite(n)) return null;
+    var c = Math.round(n * 100);
+    if (!Number.isSafeInteger(c)) return null;
+    if (c < 0 || c > GL_MAX_AMOUNT_CENTS) return null;
+    return c;
+  }
+
+  /* 已存金额：必须是安全整数分（字符串/空值/布尔一律不合格） */
+  function glIsCents(v) {
+    return Number.isSafeInteger(v) && v >= 0 && v <= GL_MAX_AMOUNT_CENTS;
+  }
+
+  /* 已存比例：整数基点 0..10000 */
+  function glIsBp(v) {
+    return Number.isSafeInteger(v) && v >= 0 && v <= 10000;
+  }
+
+  function glBadAmountCode(v) {
+    if (typeof v === 'number' && isFinite(v) && v > GL_MAX_AMOUNT_CENTS) return 'amount_overflow';
+    return 'bad_amount';
+  }
+
+  /* 对象金额合计；任一值非法或合计溢出返回 null */
+  function glSumCents(map) {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
+    var keys = Object.keys(map), sum = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var c = map[keys[i]];
+      if (!glIsCents(c)) return null;
+      sum += c;
+      if (!Number.isSafeInteger(sum) || sum > GL_MAX_AMOUNT_CENTS) return null;
+    }
+    return sum;
+  }
+
+  /* 等分：整数分；余数按参与人顺序各补 1 分；重复 id 只计一次 */
+  function glSplitEqualCents(totalCents, ids) {
+    if (!glIsCents(totalCents)) return null;
+    if (!Array.isArray(ids)) return null;
+    var list = [], seen = Object.create(null);
+    for (var k = 0; k < ids.length; k++) {
+      var id = ids[k] == null ? '' : String(ids[k]);
+      if (!id || seen[id]) continue;
+      seen[id] = 1;
+      list.push(id);
+    }
+    var n = list.length;
+    if (!n) return null;
+    var base = Math.floor(totalCents / n);
+    var rem = totalCents - base * n;
+    var out = {};
+    for (var i = 0; i < n; i++) out[list[i]] = base + (i < rem ? 1 : 0);
+    return out;
+  }
+
+  /* 比例：items=[{id,bp}]；最大余数法；合计严格等于 totalCents */
+  function glSplitRatioCents(totalCents, items) {
+    if (!glIsCents(totalCents) || !Array.isArray(items)) return null;
+    var rows = [], seen = Object.create(null), sumBp = 0;
+    for (var k = 0; k < items.length; k++) {
+      var item = items[k];
+      if (!item || typeof item !== 'object') continue;
+      var id = item.id == null ? '' : String(item.id);
+      if (!id || seen[id]) continue;
+      if (!glIsBp(item.bp)) return null;
+      seen[id] = 1;
+      rows.push({ id: id, bp: item.bp, idx: k, cents: 0, frac: 0 });
+      sumBp += item.bp;
+    }
+    if (!rows.length || !sumBp) return null;
+    var used = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var raw = totalCents * rows[i].bp / sumBp;
+      var floor = Math.floor(raw);
+      rows[i].cents = floor;
+      rows[i].frac = raw - floor;
+      used += floor;
+    }
+    var rem = totalCents - used;
+    var order = rows.slice().sort(function (a, b) { return b.frac - a.frac || a.idx - b.idx; });
+    for (i = 0; i < rem; i++) order[i % order.length].cents += 1;
+    var out = {};
+    for (i = 0; i < rows.length; i++) out[rows[i].id] = rows[i].cents;
+    return out;
+  }
+
+  function glIdSet(ids) {
+    var set = Object.create(null);
+    if (Array.isArray(ids)) {
+      for (var i = 0; i < ids.length; i++) {
+        var id = ids[i] == null ? '' : String(ids[i]);
+        if (id) set[id] = 1;
+      }
+    }
+    return set;
+  }
+
+  /* 参与人数组与明细键集合是否完全一致（用于 mismatch 警告） */
+  function glIdsMatchKeys(ids, map) {
+    if (!Array.isArray(ids) || !map || typeof map !== 'object' || Array.isArray(map)) return false;
+    var set = glIdSet(ids), keys = Object.keys(map), n = 0;
+    for (var i = 0; i < keys.length; i++) {
+      if (!keys[i] || !set[keys[i]]) return false;
+      n++;
+    }
+    for (var k in set) {
+      if (Object.prototype.hasOwnProperty.call(set, k)) n--;
+    }
+    return n === 0;
+  }
+
+  /* 费用分摊：只算金额，不校验成员是否存在；返回 {ok, code, shares, diffCents|diffBp} */
+  function glExpenseShares(ex) {
+    if (!ex || typeof ex !== 'object') return { ok: false, code: 'bad_expense', shares: null };
+    var amount = ex.amountCents;
+    if (!glIsCents(amount)) return { ok: false, code: glBadAmountCode(amount), shares: null };
+    if (amount === 0) return { ok: false, code: 'bad_amount', shares: null };
+    if (!glModeValid(ex.mode)) return { ok: false, code: 'bad_mode', shares: null };
+
+    if (ex.mode === 'personal') {
+      var owner = ex.ownerId == null ? '' : String(ex.ownerId);
+      if (!owner) return { ok: false, code: 'no_participant', shares: null };
+      var one = {};
+      one[owner] = amount;
+      return { ok: true, code: null, shares: one };
+    }
+
+    if (ex.mode === 'sharedMembers') {
+      var eq = glSplitEqualCents(amount, ex.participantIds);
+      if (!eq) return { ok: false, code: 'no_participant', shares: null };
+      return { ok: true, code: null, shares: eq };
+    }
+
+    if (ex.mode === 'actual') {
+      var actual = ex.actualCents;
+      if (!actual || typeof actual !== 'object' || Array.isArray(actual)) {
+        return { ok: false, code: 'no_participant', shares: null };
+      }
+      var keys = Object.keys(actual);
+      if (!keys.length) return { ok: false, code: 'no_participant', shares: null };
+      var out = {}, sum = 0;
+      for (var i = 0; i < keys.length; i++) {
+        var c = actual[keys[i]];
+        if (!glIsCents(c)) return { ok: false, code: glBadAmountCode(c), shares: null };
+        sum += c;
+        if (!Number.isSafeInteger(sum) || sum > GL_MAX_AMOUNT_CENTS) {
+          return { ok: false, code: 'amount_overflow', shares: null };
+        }
+        out[keys[i]] = c;
+      }
+      if (sum !== amount) {
+        return { ok: false, code: 'actual_sum_mismatch', shares: null, diffCents: sum - amount };
+      }
+      return { ok: true, code: null, shares: out };
+    }
+
+    if (ex.mode === 'custom') {
+      if (ex.customType === 'amount') {
+        var custom = ex.customCents;
+        if (!custom || typeof custom !== 'object' || Array.isArray(custom)) {
+          return { ok: false, code: 'no_participant', shares: null };
+        }
+        var ck = Object.keys(custom);
+        if (!ck.length) return { ok: false, code: 'no_participant', shares: null };
+        var outC = {}, sumC = 0;
+        for (var j = 0; j < ck.length; j++) {
+          var cc = custom[ck[j]];
+          if (!glIsCents(cc)) return { ok: false, code: glBadAmountCode(cc), shares: null };
+          sumC += cc;
+          if (!Number.isSafeInteger(sumC) || sumC > GL_MAX_AMOUNT_CENTS) {
+            return { ok: false, code: 'amount_overflow', shares: null };
+          }
+          outC[ck[j]] = cc;
+        }
+        if (sumC !== amount) {
+          return { ok: false, code: 'custom_amount_mismatch', shares: null, diffCents: sumC - amount };
+        }
+        return { ok: true, code: null, shares: outC };
+      }
+      if (ex.customType === 'ratio') {
+        var ratios = ex.customRatiosBp;
+        if (!ratios || typeof ratios !== 'object' || Array.isArray(ratios)) {
+          return { ok: false, code: 'no_participant', shares: null };
+        }
+        var rk = Object.keys(ratios);
+        if (!rk.length) return { ok: false, code: 'no_participant', shares: null };
+        var items = [], sumBp = 0;
+        for (var m = 0; m < rk.length; m++) {
+          var bp = ratios[rk[m]];
+          if (!glIsBp(bp)) return { ok: false, code: 'bad_ratio', shares: null };
+          items.push({ id: rk[m], bp: bp });
+          sumBp += bp;
+        }
+        if (sumBp !== 10000) {
+          return { ok: false, code: 'custom_ratio_mismatch', shares: null, diffBp: sumBp - 10000 };
+        }
+        var rs = glSplitRatioCents(amount, items);
+        if (!rs) return { ok: false, code: 'no_participant', shares: null };
+        return { ok: true, code: null, shares: rs };
+      }
+      return { ok: false, code: 'bad_custom_type', shares: null };
+    }
+
+    return { ok: false, code: 'bad_mode', shares: null };
+  }
+
+  /* 读取时派生异常：不改金额、不改引用、不写库；level=block 不计入统计 */
+  function glExpenseIssues(ex, memberIds) {
+    var out = [];
+    if (!ex || typeof ex !== 'object') {
+      out.push({ code: 'bad_expense', level: 'block', detail: '费用记录无效' });
+      return out;
+    }
+    var members = glIdSet(memberIds);
+    function add(code, level, detail) {
+      out.push({ code: code, level: level, detail: detail || '' });
+    }
+    var amount = ex.amountCents;
+    if (!Number.isSafeInteger(amount) || amount < 0) {
+      add('bad_amount', 'block', '金额不是有效的非负整数分');
+    } else if (amount > GL_MAX_AMOUNT_CENTS) {
+      add('amount_overflow', 'block', '金额超出可记录范围');
+    } else if (amount === 0) {
+      add('bad_amount', 'block', '金额为 0');
+    }
+    if (!glModeValid(ex.mode)) add('bad_mode', 'block', '承担方式无效');
+
+    var payer = ex.payerId == null ? '' : String(ex.payerId);
+    if (payer && !members[payer]) add('unknown_payer', 'warn', '付款人不存在：' + payer);
+
+    var i;
+    if (ex.mode === 'personal') {
+      var owner = ex.ownerId == null ? '' : String(ex.ownerId);
+      if (!owner) add('no_participant', 'block', '个人承担缺少承担人');
+      else if (!members[owner]) add('unknown_member', 'block', '承担人不存在：' + owner);
+    } else if (ex.mode === 'sharedMembers') {
+      var pids = Array.isArray(ex.participantIds) ? ex.participantIds : [];
+      if (!pids.length) add('no_participant', 'block', '未选择参与人');
+      for (i = 0; i < pids.length; i++) {
+        var pid = pids[i] == null ? '' : String(pids[i]);
+        if (!pid) add('no_participant', 'block', '参与人 id 为空');
+        else if (!members[pid]) add('unknown_member', 'block', '参与人不存在：' + pid);
+      }
+    } else if (ex.mode === 'actual') {
+      var actual = ex.actualCents;
+      if (!actual || typeof actual !== 'object' || Array.isArray(actual) || !Object.keys(actual).length) {
+        add('no_participant', 'block', '缺少按人员实际金额明细');
+      } else {
+        var ak = Object.keys(actual), sumA = 0, badA = false;
+        for (i = 0; i < ak.length; i++) {
+          if (!ak[i]) add('unknown_member', 'block', '明细成员 id 为空');
+          else if (!members[ak[i]]) add('unknown_member', 'block', '明细成员不存在：' + ak[i]);
+          var va = actual[ak[i]];
+          if (!Number.isSafeInteger(va) || va < 0) {
+            add('bad_amount', 'block', '明细金额无效：' + ak[i]);
+            badA = true;
+          } else if (va > GL_MAX_AMOUNT_CENTS) {
+            add('amount_overflow', 'block', '明细金额溢出：' + ak[i]);
+            badA = true;
+          } else {
+            sumA += va;
+          }
+        }
+        if (!badA && Number.isSafeInteger(amount) && amount > 0 &&
+            amount <= GL_MAX_AMOUNT_CENTS && sumA !== amount) {
+          add('actual_sum_mismatch', 'block', '明细合计与总额不一致');
+          out[out.length - 1].diffCents = sumA - amount;
+        }
+        if (!glIdsMatchKeys(ex.participantIds, actual)) {
+          add('participant_actual_mismatch', 'warn', '参与人列表与明细成员不一致');
+        }
+      }
+    } else if (ex.mode === 'custom') {
+      var isAmount = ex.customType === 'amount';
+      var isRatio = ex.customType === 'ratio';
+      if (!isAmount && !isRatio) {
+        add('bad_custom_type', 'block', '自定义分摊类型无效');
+      } else {
+        var map = isAmount ? ex.customCents : ex.customRatiosBp;
+        if (!map || typeof map !== 'object' || Array.isArray(map) || !Object.keys(map).length) {
+          add('no_participant', 'block', isAmount ? '缺少自定义金额' : '缺少自定义比例');
+        } else {
+          var mk = Object.keys(map), sumM = 0, badM = false;
+          for (i = 0; i < mk.length; i++) {
+            if (!mk[i]) add('unknown_member', 'block', '分摊成员 id 为空');
+            else if (!members[mk[i]]) add('unknown_member', 'block', '分摊成员不存在：' + mk[i]);
+            var vm = map[mk[i]];
+            if (isAmount) {
+              if (!Number.isSafeInteger(vm) || vm < 0) {
+                add('bad_amount', 'block', '分摊金额无效：' + mk[i]);
+                badM = true;
+              } else if (vm > GL_MAX_AMOUNT_CENTS) {
+                add('amount_overflow', 'block', '分摊金额溢出：' + mk[i]);
+                badM = true;
+              } else {
+                sumM += vm;
+              }
+            } else if (!glIsBp(vm)) {
+              add('bad_ratio', 'block', '比例无效：' + mk[i]);
+              badM = true;
+            } else {
+              sumM += vm;
+            }
+          }
+          if (isAmount) {
+            if (!badM && Number.isSafeInteger(amount) && amount > 0 &&
+                amount <= GL_MAX_AMOUNT_CENTS && sumM !== amount) {
+              add('custom_amount_mismatch', 'block', '自定义金额合计与总额不一致');
+              out[out.length - 1].diffCents = sumM - amount;
+            }
+          } else if (!badM && sumM !== 10000) {
+            add('custom_ratio_mismatch', 'block', '自定义比例合计不是 100%');
+            out[out.length - 1].diffBp = sumM - 10000;
+          }
+          if (!glIdsMatchKeys(ex.participantIds, map)) {
+            add('participant_custom_mismatch', 'warn', '参与人列表与分摊明细成员不一致');
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  function glIssuesBlock(issues) {
+    var list = issues || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].level === 'block') return true;
+    }
+    return false;
+  }
+
+  /* 新保存严格校验：返回 {ok, errors}；有错误即拒绝保存 */
+  function glValidateExpense(ex, memberIds) {
+    var errors = [];
+    function add(code, detail) {
+      errors.push({ code: code, detail: detail || '' });
+    }
+    if (!ex || typeof ex !== 'object') {
+      add('bad_expense', '费用记录无效');
+      return { ok: false, errors: errors };
+    }
+    var members = glIdSet(memberIds);
+    var amount = ex.amountCents;
+    var amountOk = false;
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      add('bad_amount', '金额必须是大于 0 的整数分');
+    } else if (amount > GL_MAX_AMOUNT_CENTS) {
+      add('amount_overflow', '金额超出可记录范围');
+    } else {
+      amountOk = true;
+    }
+    if (!glModeValid(ex.mode)) add('bad_mode', '承担方式无效');
+    var payer = ex.payerId == null ? '' : String(ex.payerId);
+    if (payer && !members[payer]) add('unknown_payer', '付款人不存在：' + payer);
+
+    function checkIds(ids, label) {
+      var list = Array.isArray(ids) ? ids : [];
+      if (!list.length) {
+        add('no_participant', label + '未选择');
+        return;
+      }
+      var seen = Object.create(null);
+      for (var i = 0; i < list.length; i++) {
+        var id = list[i] == null ? '' : String(list[i]);
+        if (!id) add('no_participant', label + '存在空 id');
+        else if (!members[id]) add('unknown_member', label + '不存在：' + id);
+        else if (seen[id]) add('no_participant', label + '重复：' + id);
+        else seen[id] = 1;
+      }
+    }
+
+    var i;
+    if (ex.mode === 'personal') {
+      var owner = ex.ownerId == null ? '' : String(ex.ownerId);
+      if (!owner) add('no_participant', '个人承担缺少承担人');
+      else if (!members[owner]) add('unknown_member', '承担人不存在：' + owner);
+    } else if (ex.mode === 'sharedMembers') {
+      checkIds(ex.participantIds, '参与人');
+    } else if (ex.mode === 'actual') {
+      checkIds(ex.participantIds, '参与人');
+      var actual = ex.actualCents;
+      if (!actual || typeof actual !== 'object' || Array.isArray(actual) || !Object.keys(actual).length) {
+        add('no_participant', '缺少按人员实际金额明细');
+      } else {
+        var ak = Object.keys(actual), sumA = 0, badA = false;
+        for (i = 0; i < ak.length; i++) {
+          if (!ak[i]) add('unknown_member', '明细成员 id 为空');
+          else if (!members[ak[i]]) add('unknown_member', '明细成员不存在：' + ak[i]);
+          var va = actual[ak[i]];
+          if (!Number.isSafeInteger(va) || va < 0) {
+            add('bad_amount', '明细金额无效：' + ak[i]);
+            badA = true;
+          } else if (va > GL_MAX_AMOUNT_CENTS) {
+            add('amount_overflow', '明细金额溢出：' + ak[i]);
+            badA = true;
+          } else {
+            sumA += va;
+          }
+        }
+        if (!badA && amountOk && sumA !== amount) add('actual_sum_mismatch', '明细合计与总额不一致');
+        if (!glIdsMatchKeys(ex.participantIds, actual)) {
+          add('participant_actual_mismatch', '参与人列表与明细成员不一致');
+        }
+      }
+    } else if (ex.mode === 'custom') {
+      var isAmount = ex.customType === 'amount';
+      var isRatio = ex.customType === 'ratio';
+      if (!isAmount && !isRatio) {
+        add('bad_custom_type', '自定义分摊类型无效');
+      } else {
+        var map = isAmount ? ex.customCents : ex.customRatiosBp;
+        if (!map || typeof map !== 'object' || Array.isArray(map) || !Object.keys(map).length) {
+          add('no_participant', isAmount ? '缺少自定义金额' : '缺少自定义比例');
+        } else {
+          var mk = Object.keys(map), sumM = 0, badM = false;
+          for (i = 0; i < mk.length; i++) {
+            if (!mk[i]) add('unknown_member', '分摊成员 id 为空');
+            else if (!members[mk[i]]) add('unknown_member', '分摊成员不存在：' + mk[i]);
+            var vm = map[mk[i]];
+            if (isAmount) {
+              if (!Number.isSafeInteger(vm) || vm < 0) {
+                add('bad_amount', '分摊金额无效：' + mk[i]);
+                badM = true;
+              } else if (vm > GL_MAX_AMOUNT_CENTS) {
+                add('amount_overflow', '分摊金额溢出：' + mk[i]);
+                badM = true;
+              } else {
+                sumM += vm;
+              }
+            } else if (!glIsBp(vm)) {
+              add('bad_ratio', '比例无效：' + mk[i]);
+              badM = true;
+            } else {
+              sumM += vm;
+            }
+          }
+          if (isAmount) {
+            if (!badM && amountOk && sumM !== amount) add('custom_amount_mismatch', '自定义金额合计与总额不一致');
+          } else if (!badM && sumM !== 10000) {
+            add('custom_ratio_mismatch', '自定义比例合计不是 100%');
+          }
+          if (!glIdsMatchKeys(ex.participantIds, map)) {
+            add('participant_custom_mismatch', '参与人列表与分摊明细成员不一致');
+          }
+        }
+      }
+    }
+    return { ok: !errors.length, errors: errors };
+  }
+
+  /* 装备成本分摊：personal → ownerId 全额；shared → shareIds 等分；none → 空 */
+  function glGearShares(gear, snapshotCents) {
+    if (!gear || typeof gear !== 'object') return null;
+    if (!glIsCents(snapshotCents)) return null;
+    var mode = gear.costMode || 'personal';
+    if (mode === 'none') return {};
+    if (mode === 'personal') {
+      var owner = gear.ownerId == null ? '' : String(gear.ownerId);
+      if (!owner) return null;
+      var out = {};
+      out[owner] = snapshotCents;
+      return out;
+    }
+    if (mode === 'shared') return glSplitEqualCents(snapshotCents, gear.shareIds);
+    return null;
+  }
+
+  /* C12 + O1：按最终正数承担人数分类；actual+交通 例外归个人 */
+  function glClassifyShareKind(shares, isExpense, cat, mode) {
+    if (!shares || typeof shares !== 'object') return 'none';
+    var ids = Object.keys(shares), positive = 0;
+    for (var i = 0; i < ids.length; i++) {
+      if (shares[ids[i]] > 0) positive++;
+    }
+    if (!positive) return 'none';
+    if (positive === 1) return 'individual';
+    if (isExpense && mode === 'actual' && cat === '交通') return 'individual';
+    return 'multiBearer';
+  }
+
+  /* 快照金额 = 单次成本（元）× 计次；计次至少 1；非法或溢出返回 null */
+  function glSnapshotCents(unitCostYuan, useIncrement) {
+    if (typeof unitCostYuan !== 'number' || !isFinite(unitCostYuan) || unitCostYuan < 0) return null;
+    var unit = Math.round(unitCostYuan * 100);
+    if (!Number.isSafeInteger(unit) || unit < 0 || unit > GL_MAX_AMOUNT_CENTS) return null;
+    var inc = Number(useIncrement);
+    if (!isFinite(inc)) inc = 1;
+    inc = Math.max(1, Math.floor(inc));
+    var sum = unit * inc;
+    if (!Number.isSafeInteger(sum) || sum > GL_MAX_AMOUNT_CENTS) return null;
+    return sum;
+  }
+
+  var GL_COST_CORE = {
+    MAX_AMOUNT_CENTS: GL_MAX_AMOUNT_CENTS,
+    modes: GL_EXPENSE_MODES.slice(),
+    modeValid: glModeValid,
+    yuanToCents: glYuanToCents,
+    isCents: glIsCents,
+    isBp: glIsBp,
+    sumCents: glSumCents,
+    splitEqualCents: glSplitEqualCents,
+    splitRatioCents: glSplitRatioCents,
+    idSet: glIdSet,
+    idsMatchKeys: glIdsMatchKeys,
+    expenseShares: glExpenseShares,
+    expenseIssues: glExpenseIssues,
+    issuesBlock: glIssuesBlock,
+    validateExpense: glValidateExpense,
+    gearShares: glGearShares,
+    classifyShareKind: glClassifyShareKind,
+    snapshotCents: glSnapshotCents
+  };
+  if (typeof module === 'object' && module && module.exports) {
+    module.exports = GL_COST_CORE;
+  }
+  /* GL_COST_CORE_END */
+
+  /* =========================================================
+     GL_TRIP_V2 —— v2 行程数据模型、归一化与成本聚合（阶段 2）
+     约束：纯函数；不读 DB / DOM / localStorage / 当前时间。
+     uid、now、today、单次成本解析器由调用方传入。
+     ========================================================= */
+  /* GL_TRIP_V2_BEGIN */
+  var GL_V2_DATA_MODEL = 2;
+
+  function glV2Clone(x) {
+    return x == null ? x : JSON.parse(JSON.stringify(x));
+  }
+
+  function glV2IsTrip(t) {
+    return !!(t && typeof t === 'object' && t.costModel === 2);
+  }
+
+  function glV2HasAny(trips) {
+    var list = trips || [];
+    for (var i = 0; i < list.length; i++) {
+      if (glV2IsTrip(list[i]) && !list[i].deleted) return true;
+    }
+    return false;
+  }
+
+  function glV2MemberIds(members) {
+    var out = [], seen = Object.create(null);
+    var list = Array.isArray(members) ? members : [];
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (!m || typeof m !== 'object') continue;
+      var id = m.id == null ? '' : String(m.id);
+      if (!id || seen[id]) continue;
+      seen[id] = 1;
+      out.push(id);
+    }
+    return out;
+  }
+
+  function glV2SelfId(members) {
+    var list = Array.isArray(members) ? members : [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].self && list[i].id) return String(list[i].id);
+    }
+    return list.length && list[0] && list[0].id ? String(list[0].id) : '';
+  }
+
+  /* 成员结构归一：补 id、只留一个 self、空姓名给默认名；不删除费用/装备里的引用 */
+  function glV2NormalizeMembers(members, opts) {
+    opts = opts || {};
+    var uid = typeof opts.uid === 'function'
+      ? opts.uid
+      : function () { return 'm' + Math.random().toString(36).slice(2, 8); };
+    if (!Array.isArray(members) || !members.length) {
+      return { members: [{ id: uid(), name: '我', self: true }], changed: true };
+    }
+    var out = [], seen = Object.create(null), selfSeen = false, changed = false;
+    members.forEach(function (m) {
+      if (!m || typeof m !== 'object') { changed = true; return; }
+      if (!m.id) { m.id = uid(); changed = true; }
+      var id = String(m.id);
+      if (seen[id]) { changed = true; return; }
+      seen[id] = 1;
+      if (m.self) {
+        if (selfSeen) { m.self = false; changed = true; }
+        else selfSeen = true;
+      }
+      if (!String(m.name == null ? '' : m.name).trim()) {
+        m.name = '同行者' + (out.length + 1);
+        changed = true;
+      }
+      out.push(m);
+    });
+    if (!out.length) {
+      return { members: [{ id: uid(), name: '我', self: true }], changed: true };
+    }
+    if (!selfSeen) { out[0].self = true; changed = true; }
+    return { members: out, changed: changed };
+  }
+
+  /* 费用结构归一：补 id/时间戳/软删除/来源/付款人空值；不改金额、模式、引用 */
+  function glV2NormalizeExpenses(expenses, opts) {
+    opts = opts || {};
+    var uid = typeof opts.uid === 'function'
+      ? opts.uid
+      : function () { return 'e' + Math.random().toString(36).slice(2, 8); };
+    var now = Number(opts.now) || 0;
+    if (!Array.isArray(expenses)) return { expenses: [], changed: true };
+    var out = [], seen = Object.create(null), changed = false;
+    expenses.forEach(function (ex) {
+      if (!ex || typeof ex !== 'object') { changed = true; return; }
+      if (!ex.id) { ex.id = uid(); changed = true; }
+      var id = String(ex.id);
+      if (seen[id]) { changed = true; return; }
+      seen[id] = 1;
+      if (ex.deleted == null) { ex.deleted = false; changed = true; }
+      if (!Number(ex.createdAt)) { ex.createdAt = now; changed = true; }
+      if (!Number(ex.updatedAt)) { ex.updatedAt = now; changed = true; }
+      if (ex.source == null) { ex.source = 'manual'; changed = true; }
+      if (ex.estimated == null) { ex.estimated = false; changed = true; }
+      if (ex.payerId == null) { ex.payerId = ''; changed = true; }
+      out.push(ex);
+    });
+    return { expenses: out, changed: changed };
+  }
+
+  function glV2NormalizeTrip(t, opts) {
+    if (!glV2IsTrip(t)) return { trip: t, changed: false };
+    var changed = false;
+    var m = glV2NormalizeMembers(t.members, opts);
+    if (m.changed) changed = true;
+    t.members = m.members;
+    var e = glV2NormalizeExpenses(t.expenses, opts);
+    if (e.changed) changed = true;
+    t.expenses = e.expenses;
+    var n = t.members.length;
+    if (Number(t.companions) !== n) { t.companions = n; changed = true; }
+    return { trip: t, changed: changed };
+  }
+
+  /* 装备承担方式默认值：只补缺省，不删除/不改写已有引用 */
+  function glV2NormalizeGear(g, members, opts) {
+    if (!g || typeof g !== 'object') return { gear: g, changed: false };
+    opts = opts || {};
+    var changed = false;
+    var self = glV2SelfId(members);
+    if (g.costMode !== 'personal' && g.costMode !== 'shared' && g.costMode !== 'none') {
+      g.costMode = 'personal';
+      changed = true;
+    }
+    if (g.costMode === 'personal' && !g.ownerId && self) {
+      g.ownerId = self;
+      changed = true;
+    }
+    if (g.costMode === 'shared' && (!Array.isArray(g.shareIds) || !g.shareIds.length)) {
+      g.shareIds = glV2MemberIds(members);
+      changed = true;
+    }
+    var keys = ['costSnapshotCents', 'costSnapshotUnitCents', 'costSnapshotUseCount',
+      'costSnapshotAt', 'costSnapshotSource'];
+    keys.forEach(function (k) {
+      if (g[k] === undefined) { g[k] = null; changed = true; }
+    });
+    if (g.costSnapshotEstimated == null) { g.costSnapshotEstimated = false; changed = true; }
+    return { gear: g, changed: changed };
+  }
+
+  /* 单件装备是否需要重算/是否需要确认；供完成流程与自测共用 */
+  function glV2SnapshotDecision(gear, tripStatus, useMode) {
+    var g = gear || {};
+    if (g.costMode === 'none' || useMode === 'daily' || useMode === 'none') {
+      return { recalc: false, confirm: false, reason: 'excluded' };
+    }
+    var inc = Math.max(1, Math.floor(Number(g.useIncrement) || 1));
+    var reusable = g.costSnapshotCents != null && glIsCents(g.costSnapshotCents) &&
+      Number(g.costSnapshotUseCount) === inc && !!g.costSnapshotSource;
+    if (reusable) return { recalc: false, confirm: false, reason: 'reuse' };
+    var attemptedMissing = g.costSnapshotCents == null &&
+      (g.costSnapshotAt != null || g.costSnapshotSource != null);
+    if (attemptedMissing) return { recalc: false, confirm: false, reason: 'missing' };
+    var hasSnapshot = g.costSnapshotCents != null || g.costSnapshotAt != null ||
+      g.costSnapshotSource != null;
+    return {
+      recalc: true,
+      confirm: !!(hasSnapshot || tripStatus === '已完成'),
+      reason: 'recalc'
+    };
+  }
+
+  function glV2SnapshotFromUnit(unitCents, useIncrement) {
+    if (!glIsCents(unitCents)) return null;
+    var inc = Math.max(1, Math.floor(Number(useIncrement) || 1));
+    var sum = unitCents * inc;
+    if (!Number.isSafeInteger(sum) || sum < 0 || sum > GL_MAX_AMOUNT_CENTS) return null;
+    return sum;
+  }
+
+  function glV2CatKey(cat) {
+    if (cat === '交通') return 'transport';
+    if (cat === '住宿') return 'lodging';
+    if (cat === '餐饮') return 'food';
+    return 'other';
+  }
+
+  /* v2 成本聚合：只读；快照优先；异常费用/装备不计入；返回 6.1 扩展字段 */
+  function glV2Compute(trip, gears, opts) {
+    opts = opts || {};
+    var t = trip || {};
+    var members = Array.isArray(t.members) ? t.members : [];
+    var ids = glV2MemberIds(members);
+    var byPerson = {};
+    ids.forEach(function (id) {
+      byPerson[id] = {
+        gear: 0, transport: 0, lodging: 0, food: 0, other: 0,
+        individual: 0, multiBearer: 0, total: 0
+      };
+    });
+    var byCategory = { gear: 0, transport: 0, lodging: 0, food: 0, other: 0 };
+    var warnings = [], invalidExpenses = [], invalidExpenseCents = 0;
+    var complete = true;
+    var gearCents = 0, used = 0, missingGearCount = 0;
+    var expenseCents = 0, expenseCount = 0;
+    var individualTotalCents = 0, multiBearerTotalCents = 0, multiBearerItemCount = 0;
+    var completed = t.status === '已完成';
+
+    function warn(code) { warnings.push(code); }
+    function fail(code) { complete = false; warn(code); }
+    function safeAdd(a, b) {
+      var s = a + b;
+      if (!Number.isSafeInteger(s) || s < 0 || s > GL_MAX_AMOUNT_CENTS) return null;
+      return s;
+    }
+    function addInvalid(ex) {
+      invalidExpenses.push(ex.id || ex.title || '');
+      if (glIsCents(ex.amountCents) && ex.amountCents > 0) {
+        var next = safeAdd(invalidExpenseCents, ex.amountCents);
+        if (next == null) { invalidExpenseCents = 0; fail('invalid_expense_overflow'); }
+        else invalidExpenseCents = next;
+      }
+    }
+    function applyShares(shares, kind, catKey, amount, label) {
+      var keys = Object.keys(shares || {}), sum = 0, ok = true;
+      for (var i = 0; i < keys.length; i++) {
+        var v = shares[keys[i]];
+        if (!byPerson[keys[i]] || !glIsCents(v)) { ok = false; break; }
+        sum += v;
+      }
+      if (!ok || sum !== amount) { fail('share_mismatch:' + label); return 0; }
+      keys.forEach(function (id) {
+        var v = shares[id];
+        var row = byPerson[id];
+        row[catKey] += v;
+        row.total += v;
+        if (kind === 'individual') row.individual += v;
+        else if (kind === 'multiBearer') row.multiBearer += v;
+        if (!Number.isSafeInteger(row.total) || row.total > GL_MAX_AMOUNT_CENTS) {
+          fail('person_overflow:' + id);
+        }
+      });
+      if (kind === 'individual') {
+        var ni = safeAdd(individualTotalCents, amount);
+        if (ni == null) fail('individual_total_overflow');
+        else individualTotalCents = ni;
+      } else if (kind === 'multiBearer') {
+        var nm = safeAdd(multiBearerTotalCents, amount);
+        if (nm == null) fail('multi_total_overflow');
+        else multiBearerTotalCents = nm;
+        multiBearerItemCount++;
+      }
+      return amount;
+    }
+
+    (gears || []).forEach(function (g) {
+      if (!g || g.deleted || g.actualUse !== true) return;
+      var mode = g.costMode || 'personal';
+      if (mode !== 'personal' && mode !== 'shared') {
+        if (mode !== 'none') fail('gear_bad_mode:' + g.id);
+        return;
+      }
+      var useMode = g.useMode;
+      if (!useMode && typeof opts.getUseMode === 'function') useMode = opts.getUseMode(g.assetId);
+      useMode = useMode || 'trip';
+      if (useMode === 'daily' || useMode === 'none') return;
+
+      var shareIds = null;
+      if (mode === 'shared') {
+        shareIds = Array.isArray(g.shareIds) ? g.shareIds.map(String) : [];
+        if (!shareIds.length) { fail('gear_no_participant:' + g.id); return; }
+        for (var si = 0; si < shareIds.length; si++) {
+          if (!byPerson[shareIds[si]]) { fail('gear_unknown_member:' + g.id); return; }
+        }
+      } else {
+        var owner = g.ownerId == null ? '' : String(g.ownerId);
+        if (!owner) { fail('gear_no_owner:' + g.id); return; }
+        if (!byPerson[owner]) { fail('gear_unknown_member:' + g.id); return; }
+      }
+
+      var cents = g.costSnapshotCents;
+      if (cents == null) {
+        if (completed) { missingGearCount++; fail('snapshot_missing:' + g.id); }
+        return;
+      }
+      if (!glIsCents(cents)) {
+        if (completed) { missingGearCount++; fail('snapshot_invalid:' + g.id); }
+        return;
+      }
+      var inc = Math.max(1, Math.floor(Number(g.useIncrement) || 1));
+      if (Number(g.costSnapshotUseCount) !== inc) warn('snapshot_stale:' + g.id);
+      if (g.costSnapshotEstimated) warn('snapshot_estimated:' + g.id);
+
+      var shares = mode === 'shared'
+        ? glGearShares({ costMode: 'shared', shareIds: shareIds }, cents)
+        : glGearShares({ costMode: 'personal', ownerId: owner }, cents);
+      if (!shares) { fail('gear_share_failed:' + g.id); return; }
+      var kind = glClassifyShareKind(shares, false, '', mode);
+      if (kind === 'none' && cents > 0) { fail('gear_no_positive:' + g.id); return; }
+
+      var nextGear = safeAdd(gearCents, cents);
+      if (nextGear == null) { fail('gear_total_overflow'); return; }
+      var nextCat = safeAdd(byCategory.gear, cents);
+      if (nextCat == null) { fail('gear_cat_overflow'); return; }
+      gearCents = nextGear;
+      byCategory.gear = nextCat;
+      used++;
+      applyShares(shares, kind, 'gear', cents, 'gear:' + g.id);
+    });
+
+    (t.expenses || []).forEach(function (ex) {
+      if (!ex || ex.deleted) return;
+      var issues = glExpenseIssues(ex, ids);
+      var blocked = glIssuesBlock(issues);
+      issues.forEach(function (it) {
+        if (it && it.level === 'warn') warn('expense_' + it.code + ':' + (ex.id || ''));
+      });
+      if (ex.estimated) warn('expense_estimated:' + (ex.id || ''));
+      if (blocked) {
+        complete = false;
+        addInvalid(ex);
+        return;
+      }
+      if (!glIsCents(ex.amountCents) || ex.amountCents <= 0) {
+        complete = false;
+        addInvalid(ex);
+        return;
+      }
+      var r = glExpenseShares(ex);
+      if (!r.ok || !r.shares) {
+        complete = false;
+        addInvalid(ex);
+        return;
+      }
+      var catKey = glV2CatKey(ex.cat);
+      var kind = glClassifyShareKind(r.shares, true, ex.cat, ex.mode);
+      if (kind === 'none') {
+        complete = false;
+        addInvalid(ex);
+        return;
+      }
+      var nextExpense = safeAdd(expenseCents, ex.amountCents);
+      if (nextExpense == null) { fail('expense_total_overflow'); return; }
+      var nextCat = safeAdd(byCategory[catKey], ex.amountCents);
+      if (nextCat == null) { fail('expense_cat_overflow'); return; }
+      var applied = applyShares(r.shares, kind, catKey, ex.amountCents, 'expense:' + (ex.id || ''));
+      if (applied !== ex.amountCents) return;
+      expenseCents = nextExpense;
+      byCategory[catKey] = nextCat;
+      expenseCount++;
+    });
+
+    if (!ids.length) { complete = false; warn('no_members'); }
+    var totalCents = safeAdd(gearCents, expenseCents);
+    if (totalCents == null) { complete = false; warn('total_overflow'); }
+    var allAverageCents = null;
+    if (totalCents != null && ids.length) {
+      allAverageCents = Math.round(totalCents / ids.length);
+      if (!Number.isSafeInteger(allAverageCents) || allAverageCents < 0 ||
+          allAverageCents > GL_MAX_AMOUNT_CENTS) {
+        allAverageCents = null;
+        complete = false;
+        warn('average_overflow');
+      }
+    }
+    return {
+      model: 2,
+      gear: gearCents / 100,
+      extra: expenseCents / 100,
+      total: totalCents == null ? null : totalCents / 100,
+      per: allAverageCents == null ? null : allAverageCents / 100,
+      missing: !complete,
+      used: used,
+      pending: t.status !== '已完成',
+      gearCents: gearCents,
+      expenseCents: expenseCents,
+      totalCents: totalCents,
+      knownTotalCents: totalCents == null ? 0 : totalCents,
+      complete: complete,
+      missingGearCount: missingGearCount,
+      expenseCount: expenseCount,
+      memberCount: ids.length,
+      byCategory: byCategory,
+      byPerson: byPerson,
+      individualTotalCents: individualTotalCents,
+      multiBearerTotalCents: multiBearerTotalCents,
+      multiBearerItemCount: multiBearerItemCount,
+      allAverageCents: allAverageCents,
+      warnings: warnings,
+      invalidExpenses: invalidExpenses,
+      invalidExpenseCents: invalidExpenseCents
+    };
+  }
+
+  /* 完成/重算的纯计划：先 upsert usage，再由 resolver 依据更新后的 usage 算单次成本 */
+  function glV2PlanCompletion(input) {
+    input = input || {};
+    var now = Number(input.now) || 0;
+    var today = input.today == null ? '' : String(input.today);
+    var uid = typeof input.uid === 'function'
+      ? input.uid
+      : function () { return 'u' + Math.random().toString(36).slice(2, 8); };
+    var trip = glV2Clone(input.trip);
+    var gears = glV2Clone(input.gears || []);
+    var usage = glV2Clone(input.usage || []);
+    var recalcIds = input.recalcIds || {};
+    var source = input.source === 'recalc' ? 'recalc' : 'complete';
+    var errors = [], warnings = [], missingGearIds = [];
+    var useModes = {};
+    if (!trip || typeof trip !== 'object' || trip.costModel !== 2) {
+      return { ok: false, error: new Error('不是 v2 行程'), trip: input.trip, gears: input.gears, usage: input.usage };
+    }
+    if (!trip.id) {
+      return { ok: false, error: new Error('行程缺少 id'), trip: input.trip, gears: input.gears, usage: input.usage };
+    }
+    var ids = glV2MemberIds(trip.members);
+    if (!ids.length) {
+      return { ok: false, error: new Error('行程没有成员'), trip: input.trip, gears: input.gears, usage: input.usage };
+    }
+
+    try {
+      /* 先把同一趟行程的重复 usage 收敛成一条有效记录 */
+      var groups = Object.create(null);
+      usage.forEach(function (u) {
+        if (!u || u.deleted || u.tripId !== trip.id || !u.assetId) return;
+        var old = groups[u.assetId];
+        if (!old) { groups[u.assetId] = u; return; }
+        if ((u.updatedAt || 0) > (old.updatedAt || 0)) {
+          old.deleted = true;
+          old.updatedAt = now;
+          groups[u.assetId] = u;
+        } else {
+          u.deleted = true;
+          u.updatedAt = now;
+        }
+      });
+
+      function upsertUsage(assetId, assetName, inc, demo) {
+        var matches = usage.filter(function (u) {
+          return u && u.tripId === trip.id && u.assetId === assetId;
+        });
+        var rec = null;
+        for (var i = 0; i < matches.length; i++) {
+          if (!matches[i].deleted) { rec = matches[i]; break; }
+        }
+        if (!rec) rec = matches[0] || null;
+        if (rec) {
+          rec.deleted = false;
+          rec.count = inc;
+          rec.date = today || rec.date || '';
+          rec.assetName = assetName;
+          rec.source = '行程生成';
+          rec.notes = '';
+          rec.updatedAt = now;
+        } else {
+          rec = {
+            id: uid(), assetId: assetId, assetName: assetName, tripId: trip.id,
+            date: today, count: inc, source: '行程生成', notes: '',
+            updatedAt: now, deleted: false, demo: !!demo
+          };
+          usage.push(rec);
+        }
+        matches.forEach(function (u) {
+          if (u !== rec && !u.deleted) { u.deleted = true; u.updatedAt = now; }
+        });
+        return rec;
+      }
+
+      function dropUsage(assetId) {
+        usage.forEach(function (u) {
+          if (u && !u.deleted && u.tripId === trip.id && u.assetId === assetId) {
+            u.deleted = true;
+            u.updatedAt = now;
+          }
+        });
+      }
+
+      gears.forEach(function (g) {
+        if (!g || typeof g !== 'object' || g.deleted) return;
+        var inc = Math.max(1, Math.floor(Number(g.useIncrement) || 1));
+        g.useIncrement = inc;
+        var useMode = g.useMode;
+        if (!useMode && typeof input.getUseMode === 'function') useMode = input.getUseMode(g.assetId);
+        useMode = useMode || 'trip';
+        useModes[g.id] = useMode;
+        var mode = g.costMode;
+        if (mode !== 'personal' && mode !== 'shared' && mode !== 'none') {
+          mode = 'personal';
+          g.costMode = mode;
+        }
+        if (g.actualUse !== true) { dropUsage(g.assetId); return; }
+        if (useMode === 'daily' || useMode === 'none') { dropUsage(g.assetId); return; }
+
+        var demo = typeof input.getDemo === 'function' ? !!input.getDemo(g.assetId) : !!g.demo;
+        upsertUsage(g.assetId, g.assetName || '', inc, demo);
+        if (mode === 'none') return;
+
+        var reusable = g.costSnapshotCents != null && glIsCents(g.costSnapshotCents) &&
+          Number(g.costSnapshotUseCount) === inc && !!g.costSnapshotSource;
+        var force = !!(recalcIds && recalcIds[g.id]);
+        if (reusable && !force) return;
+        /* 已记录为缺失的快照，只有显式重算/补算才重新取单次成本 */
+        var attemptedMissing = g.costSnapshotCents == null &&
+          (g.costSnapshotAt != null || g.costSnapshotSource != null);
+        if (attemptedMissing && !force) return;
+
+        var unit = null;
+        if (typeof input.resolveUnitCents === 'function') {
+          unit = input.resolveUnitCents(g.assetId, usage);
+        }
+        if (unit == null) {
+          g.costSnapshotCents = null;
+          g.costSnapshotUnitCents = null;
+          g.costSnapshotUseCount = inc;
+          g.costSnapshotAt = now;
+          g.costSnapshotSource = source;
+          g.costSnapshotEstimated = false;
+          missingGearIds.push(g.id);
+          return;
+        }
+        if (!glIsCents(unit)) throw new Error('单次成本不是安全整数分：' + g.assetId);
+        var snap = glV2SnapshotFromUnit(unit, inc);
+        if (snap == null) throw new Error('装备快照金额超出可记录范围：' + g.assetId);
+        g.costSnapshotCents = snap;
+        g.costSnapshotUnitCents = unit;
+        g.costSnapshotUseCount = inc;
+        g.costSnapshotAt = now;
+        g.costSnapshotSource = source;
+        g.costSnapshotEstimated = false;
+      });
+
+      var usageIds = Object.create(null);
+      var activePairs = Object.create(null);
+      usage.forEach(function (u) {
+        if (!u || typeof u !== 'object') return;
+        if (u.id) {
+          if (usageIds[u.id]) errors.push('usage id 重复：' + u.id);
+          else usageIds[u.id] = 1;
+        }
+        if (u.deleted || u.tripId !== trip.id) return;
+        var key = u.assetId || '';
+        if (activePairs[key]) errors.push('同一资产存在多条有效使用记录：' + key);
+        else activePairs[key] = 1;
+      });
+      gears.forEach(function (g) {
+        if (!g || g.deleted || g.actualUse !== true) return;
+        if (g.costMode === 'none') return;
+        var um = useModes[g.id] || 'trip';
+        if (um === 'daily' || um === 'none') return;
+        if (g.costSnapshotCents != null) {
+          if (!glIsCents(g.costSnapshotCents)) errors.push('快照金额非法：' + g.id);
+          var inc = Math.max(1, Math.floor(Number(g.useIncrement) || 1));
+          if (Number(g.costSnapshotUseCount) !== inc) errors.push('快照计次不一致：' + g.id);
+        }
+      });
+      if (errors.length) {
+        return {
+          ok: false, error: new Error(errors[0]), errors: errors,
+          trip: input.trip, gears: input.gears, usage: input.usage
+        };
+      }
+      trip.status = '已完成';
+      trip.updatedAt = now;
+      trip.companions = ids.length;
+      return { ok: true, trip: trip, gears: gears, usage: usage, missingGearIds: missingGearIds, warnings: warnings };
+    } catch (e) {
+      return { ok: false, error: e, trip: input.trip, gears: input.gears, usage: input.usage };
+    }
+  }
+
+  /* 单 key 原子提交的内存层：副本 → 修改 → 保存；失败返回原状态，不产生半更新 */
+  function glV2ApplyAtomic(state, mutate, save) {
+    var backup = glV2Clone(state);
+    var next;
+    try {
+      next = glV2Clone(state);
+      if (typeof mutate === 'function') mutate(next);
+    } catch (e) {
+      return { ok: false, error: e, state: backup };
+    }
+    var saved;
+    try {
+      saved = typeof save === 'function' ? save(next) : true;
+    } catch (e) {
+      saved = false;
+    }
+    if (!saved) return { ok: false, error: 'save_failed', state: backup };
+    return { ok: true, state: next };
+  }
+
+  /* 成员引用检查：任一命中即禁止删除该成员；不修改任何引用 */
+  function glV2MemberRefs(trips, tripGearList, memberId) {
+    var id = memberId == null ? '' : String(memberId);
+    var refs = [];
+    if (!id) return refs;
+    var v2ById = {};
+    (trips || []).forEach(function (t) {
+      if (!t || t.deleted || t.costModel !== 2) return;
+      v2ById[t.id] = t;
+      (t.expenses || []).forEach(function (ex) {
+        if (!ex || ex.deleted) return;
+        var hit = ex.ownerId === id || ex.payerId === id ||
+          (Array.isArray(ex.participantIds) && ex.participantIds.indexOf(id) >= 0);
+        if (!hit && ex.actualCents && Object.prototype.hasOwnProperty.call(ex.actualCents, id)) hit = true;
+        if (!hit && ex.customCents && Object.prototype.hasOwnProperty.call(ex.customCents, id)) hit = true;
+        if (!hit && ex.customRatiosBp && Object.prototype.hasOwnProperty.call(ex.customRatiosBp, id)) hit = true;
+        if (hit) {
+          refs.push({
+            type: 'expense', tripId: t.id, tripName: t.name || '',
+            id: ex.id || '', name: ex.title || '费用'
+          });
+        }
+      });
+    });
+    (tripGearList || []).forEach(function (g) {
+      if (!g || g.deleted) return;
+      var t = v2ById[g.tripId];
+      if (!t) return;
+      var hit = g.ownerId === id ||
+        (Array.isArray(g.shareIds) && g.shareIds.indexOf(id) >= 0);
+      if (hit) {
+        refs.push({
+          type: 'gear', tripId: t.id, tripName: t.name || '',
+          id: g.id || '', name: g.assetName || '装备'
+        });
+      }
+    });
+    return refs;
+  }
+
+  function glV2BackupMeta() {
+    return { version: 4, dataModel: 2 };
+  }
+
+  var GL_TRIP_V2 = {
+    DATA_MODEL: GL_V2_DATA_MODEL,
+    clone: glV2Clone,
+    isTrip: glV2IsTrip,
+    hasAny: glV2HasAny,
+    memberIds: glV2MemberIds,
+    selfId: glV2SelfId,
+    normalizeMembers: glV2NormalizeMembers,
+    normalizeExpenses: glV2NormalizeExpenses,
+    normalizeTrip: glV2NormalizeTrip,
+    normalizeGear: glV2NormalizeGear,
+    snapshotDecision: glV2SnapshotDecision,
+    snapshotFromUnit: glV2SnapshotFromUnit,
+    catKey: glV2CatKey,
+    compute: glV2Compute,
+    planCompletion: glV2PlanCompletion,
+    applyAtomic: glV2ApplyAtomic,
+    memberRefs: glV2MemberRefs,
+    backupMeta: glV2BackupMeta
+  };
+  if (typeof module === 'object' && module && module.exports) {
+    module.exports.GL_TRIP_V2 = GL_TRIP_V2;
+    if (typeof GL_COST_CORE !== 'undefined') module.exports.GL_COST_CORE = GL_COST_CORE;
+  }
+  /* GL_TRIP_V2_END */
+
+  /* =========================================================
+     GL_STAGE3_CORE —— 阶段3 B1 门禁/模型路由/新建v2 纯辅助
+     不读 DB / DOM；只做严格布尔判断、模型分类和初始对象构建。
+     ========================================================= */
+  /* GL_STAGE3_CORE_BEGIN */
+  function glStage3CanCreateV2(flag) {
+    return flag === true;
+  }
+
+  function glStage3TripModel(costModel) {
+    if (costModel === 2) return 2;
+    if (costModel == null || costModel === 1) return 1;
+    return 99;
+  }
+
+  function glStage3MemberName(name) {
+    return String(name == null ? '' : name).trim();
+  }
+
+  function glStage3MemberIdExists(members, id) {
+    var sid = id == null ? '' : String(id);
+    var list = Array.isArray(members) ? members : [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && String(list[i].id) === sid) return true;
+    }
+    return false;
+  }
+
+  function glStage3HasV2(trips) {
+    var list = Array.isArray(trips) ? trips : [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].costModel === 2) return true;
+    }
+    return false;
+  }
+
+  /* 备份中任何 v2 痕迹都算 v2；dataModel=2 本身不算（当前 v1-only 导出也带 dataModel:2） */
+  function glStage3BackupHasV2(data) {
+    if (!data || typeof data !== 'object') return false;
+    if (glStage3HasV2(data.trips)) return true;
+    var trips = Array.isArray(data.trips) ? data.trips : [];
+    for (var i = 0; i < trips.length; i++) {
+      var t = trips[i];
+      if (!t) continue;
+      if (Array.isArray(t.members) || Array.isArray(t.expenses)) return true;
+    }
+    var gears = Array.isArray(data.tripGear) ? data.tripGear : [];
+    for (var j = 0; j < gears.length; j++) {
+      var g = gears[j];
+      if (!g) continue;
+      if (g.costSnapshotCents != null || g.costSnapshotUnitCents != null ||
+          g.costSnapshotUseCount != null || g.costSnapshotSource != null) return true;
+      if (g.costMode != null || g.ownerId != null || Array.isArray(g.shareIds)) return true;
+    }
+    return false;
+  }
+
+  function glStage3NewTrip(o) {
+    o = o || {};
+    var now = Number(o.now) || 0;
+    var uid = typeof o.uid === 'function'
+      ? o.uid
+      : function () { return 's' + Math.random().toString(36).slice(2, 8); };
+    return {
+      id: uid(),
+      name: String(o.name || ''),
+      type: o.type || '轻装一日',
+      status: o.status || '计划中',
+      startDate: o.startDate || '',
+      endDate: o.endDate || '',
+      location: o.location || '',
+      route: o.route || '',
+      weather: o.weather || '',
+      transport: '',
+      transportCost: 0,
+      lodging: '',
+      lodgingCost: 0,
+      otherCost: 0,
+      companions: 1,
+      costModel: 2,
+      members: [{ id: uid(), name: '我', self: true }],
+      expenses: [],
+      notes: o.notes || '',
+      createdAt: now,
+      updatedAt: now,
+      deleted: false
+    };
+  }
+
+  var GL_STAGE3_CORE = {
+    canCreateV2: glStage3CanCreateV2,
+    tripModel: glStage3TripModel,
+    memberName: glStage3MemberName,
+    memberIdExists: glStage3MemberIdExists,
+    hasV2: glStage3HasV2,
+    backupHasV2: glStage3BackupHasV2,
+    newTrip: glStage3NewTrip
+  };
+  if (typeof module === 'object' && module && module.exports) {
+    module.exports.GL_STAGE3_CORE = GL_STAGE3_CORE;
+  }
+  /* GL_STAGE3_CORE_END */
 
   function statusOf(it, c) {
     if (it.status === '已退役') return '已退役';
@@ -4499,6 +5991,9 @@
   var GUARDED_SHEETS = {
     'editor-sheet': '#editor-form',
     'trip-editor-sheet': '#trip-form',
+    'trip-member-sheet': '#member-form',
+    'trip-expense-sheet': '#expense-form',
+    'trip-gear-cost-sheet': '#gear-cost-form',
     'geditor-sheet': '#geditor-form',
     'tpl-editor-sheet': '#tpl-form'
   };
@@ -4808,6 +6303,10 @@
       if (manual) toast('导入事务/恢复中，同步已暂停');
       return;
     }
+    if (!STAGE3_V2_CREATE && glStage3HasV2(DB.trips)) {
+      if (manual) toast('真实环境阶段3禁止同步 v2 数据；请在隔离测试环境操作');
+      return;
+    }
     if (!window.Cloud || !Cloud.enabled() || !Cloud.isReady()) {
       if (manual) toast('未配置云端');
       return;
@@ -4833,6 +6332,10 @@
         if (Cloud.status() === 'blocked') { toast('本地保存失败，同步已暂停'); return; }
         var why = Cloud.lastError ? Cloud.lastError() : '';
         toast(why ? '同步已停止：' + why : '同步失败');
+        return;
+      }
+      if (!STAGE3_V2_CREATE && glStage3HasV2(merged.trips)) {
+        toast('云端包含 v2 数据，阶段3真实环境禁止写入；请在隔离测试环境处理');
         return;
       }
       var info = Cloud.lastSyncInfo ? Cloud.lastSyncInfo() : null;
@@ -5392,7 +6895,12 @@
         var obj = raw == null ? null : JSON.parse(raw);
         if (obj && Array.isArray(obj.items) && Array.isArray(obj.gear) && Array.isArray(obj.trips) &&
             Array.isArray(obj.tripGear) && Array.isArray(obj.usage) && Array.isArray(obj.templates)) {
+          if (!STAGE3_V2_CREATE && glStage3HasV2(obj.trips)) {
+            toast('恢复数据包含 v2，阶段3真实环境禁止写入；请在隔离测试环境处理');
+            return;
+          }
           DB = obj;
+          syncDataModelMarker();
         }
       } catch (e) {}
     }
@@ -5518,6 +7026,15 @@
     try { data = JSON.parse(text); } catch (e) { toast('文件格式不对，不是备份文件'); return null; }
     if (!data || typeof data !== 'object' || (!Array.isArray(data.items) && !Array.isArray(data.gear))) {
       toast('文件里没有台账数据'); return null;
+    }
+    if (Number(data.dataModel || 0) > DATA_MODEL_SUPPORTED) {
+      toast('备份来自更新版本的数据模型，请先升级客户端再导入');
+      return null;
+    }
+    /* 阶段3真实环境：含任何 v2 痕迹的备份整包拒绝，不做部分导入 */
+    if (!STAGE3_V2_CREATE && glStage3BackupHasV2(data)) {
+      toast('当前环境禁止导入 v2 数据（阶段3真实环境只读）；请在隔离测试环境导入');
+      return null;
     }
     var keys = ['items', 'gear', 'trips', 'tripGear', 'usage', 'templates'];
     for (var k = 0; k < keys.length; k++) {
@@ -5733,6 +7250,7 @@
     DB = plan.nextDB;
     CATS = plan.nextCats;
     OUTDOOR_CATS = plan.nextOutdoor;
+    syncDataModelMarker();
     var inv = invalidateSyncBaseline('import');
     clearPendingBaselineSnapshot();
     if (inv === 'failed') {
@@ -5814,7 +7332,8 @@
   function exportBackup() {
     var data = {
       app: 'gear-ledger',
-      version: 3,
+      version: 4,
+      dataModel: 2,
       exportedAt: new Date().toISOString(),
       items: DB.items,
       gear: DB.gear,
@@ -6310,7 +7829,44 @@
   }
   function tripCost(t) {
     if (!t) {
-      return { gear: null, extra: 0, total: null, per: null, missing: true, used: 0, pending: false };
+      return { gear: null, extra: 0, total: null, per: null, missing: true, used: 0, pending: false, model: 1 };
+    }
+    var stage3Model = glStage3TripModel(t.costModel);
+    /* 未知模型只读，不错误降级为 v1 */
+    if (stage3Model === 99) {
+      return {
+        model: 99, gear: null, extra: 0, total: null, per: null,
+        missing: true, used: 0, pending: false, complete: false,
+        gearCents: 0, expenseCents: 0, totalCents: null, knownTotalCents: 0,
+        missingGearCount: 0, expenseCount: 0, memberCount: 0,
+        byCategory: { gear: 0, transport: 0, lodging: 0, food: 0, other: 0 },
+        byPerson: {}, individualTotalCents: 0, multiBearerTotalCents: 0,
+        multiBearerItemCount: 0, allAverageCents: null,
+        warnings: ['unknown_model'], invalidExpenses: [], invalidExpenseCents: 0
+      };
+    }
+    /* 阶段2：v2 走整数分聚合；v1 保持原有浮点公式 */
+    if (stage3Model === 2) {
+      try {
+        return glV2Compute(t, tripGearOf(t.id), {
+          getUseMode: function (assetId) {
+            var asset = assetById(assetId);
+            return asset ? useModeOf(asset) : 'trip';
+          }
+        });
+      } catch (e) {
+        return {
+          model: 2, gear: 0, extra: 0, total: null, per: null,
+          missing: true, used: 0, pending: t.status !== '已完成',
+          gearCents: 0, expenseCents: 0, totalCents: null, knownTotalCents: 0,
+          complete: false, missingGearCount: 0, expenseCount: 0,
+          memberCount: Array.isArray(t.members) ? t.members.length : 0,
+          byCategory: { gear: 0, transport: 0, lodging: 0, food: 0, other: 0 },
+          byPerson: {}, individualTotalCents: 0, multiBearerTotalCents: 0,
+          multiBearerItemCount: 0, allAverageCents: null,
+          warnings: ['compute_error'], invalidExpenses: [], invalidExpenseCents: 0
+        };
+      }
     }
     var gear = 0, missing = false, used = 0;
     tripGearOf(t.id).forEach(function (g) {
@@ -6331,8 +7887,78 @@
       per: per,
       missing: missing,
       used: used,
-      pending: t.status !== '已完成'
+      pending: t.status !== '已完成',
+      model: 1
     };
+  }
+
+  /* ---------- 阶段2：v2 原子提交与快照 ---------- */
+  /* 在临时 usage 列表上调用现有 unitCostOf，保证“先写 usage、清缓存、再算单次成本” */
+  function v2ResolveUnitCents(assetId, usageList) {
+    var prev = DB.usage;
+    DB.usage = usageList;
+    usageCountCache = null;
+    usageRealCountCache = null;
+    try {
+      var it = assetById(assetId);
+      var uc = unitCostOf(it);
+      return uc == null ? null : Math.round(uc * 100);
+    } finally {
+      DB.usage = prev;
+      usageCountCache = null;
+      usageRealCountCache = null;
+    }
+  }
+
+  /* 副本修改 → 一次 saveAll → 失败恢复；v2 的完成/取消/删除 usage/移除装备共用 */
+  function v2CommitChange(mutator) {
+    if (!STAGE3_V2_CREATE) {
+      toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作');
+      return false;
+    }
+    var original = DB;
+    var result = glV2ApplyAtomic(DB, mutator, function (next) {
+      DB = next;
+      usageCountCache = null;
+      usageRealCountCache = null;
+      return saveAll();
+    });
+    if (result.ok) return true;
+    DB = original;
+    usageCountCache = null;
+    usageRealCountCache = null;
+    try {
+      renderTrips();
+      renderStats();
+      if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
+    } catch (e) {}
+    if (result.error === 'save_failed') toast('保存失败，已恢复');
+    else toast('保存失败，已恢复：' + (result.error && result.error.message ? result.error.message : '数据校验未通过'));
+    return false;
+  }
+
+  /* 把完成计划写回副本 DB：替换 trip、同 id 装备和整份 usage */
+  function v2ApplyTripPlan(next, tripId, plan) {
+    var idx = -1;
+    for (var i = 0; i < (next.trips || []).length; i++) {
+      if (next.trips[i] && next.trips[i].id === tripId) { idx = i; break; }
+    }
+    if (idx < 0) throw new Error('行程不存在');
+    next.trips[idx] = plan.trip;
+    var byId = {};
+    (plan.gears || []).forEach(function (g) { if (g && g.id) byId[g.id] = g; });
+    next.tripGear = (next.tripGear || []).map(function (g) {
+      return g && byId[g.id] ? byId[g.id] : g;
+    });
+    (plan.gears || []).forEach(function (g) {
+      if (!g || !g.id) return;
+      var found = false;
+      for (var j = 0; j < next.tripGear.length; j++) {
+        if (next.tripGear[j] && next.tripGear[j].id === g.id) { found = true; break; }
+      }
+      if (!found) next.tripGear.push(g);
+    });
+    next.usage = plan.usage || next.usage;
   }
 
   function filteredTrips() {
@@ -6410,7 +8036,23 @@
     }
   }
 
+  function setTripEditorMode(v2) {
+    var companionsRow = $('#trip-companions-row');
+    if (companionsRow) companionsRow.classList.toggle('hidden', !!v2);
+    var costSection = $('#trip-cost-section');
+    if (costSection) costSection.classList.toggle('hidden', !!v2);
+    var costCard = $('#trip-cost-card');
+    if (costCard) costCard.classList.toggle('hidden', !!v2);
+    var note = $('#trip-v2-note');
+    if (note) note.classList.toggle('hidden', !v2);
+  }
+
   function openTripEditor(t) {
+    var model = t ? glStage3TripModel(t.costModel) : (STAGE3_V2_CREATE ? 2 : 1);
+    if (model === 99) {
+      toast('此行程来自更新版本，请升级客户端后再编辑');
+      return;
+    }
     state.tripEditingId = t ? t.id : null;
     var f = $('#trip-form');
     if (!f) return;
@@ -6434,6 +8076,7 @@
     el.otherCost.value = t && t.otherCost ? t.otherCost : '';
     el.notes.value = t ? (t.notes || '') : '';
     renderTripTemplateHint(t ? false : true);
+    setTripEditorMode(model === 2);
     openSheet('#trip-editor-sheet');
   }
 
@@ -6470,8 +8113,161 @@
     }
   }
 
+  /* 阶段3 B1：在 staged DB 上套模板，避免提前改全局 DB */
+  function applyTemplateToTripTo(next, trip, tpl) {
+    var now = Date.now();
+    var misses = [], added = 0;
+    if (!Array.isArray(next.tripGear)) next.tripGear = [];
+    (tpl.items || []).forEach(function (item) {
+      var asset = templateResolveAsset(item);
+      if (!asset) {
+        if (item.name) misses.push(item.name);
+        return;
+      }
+      var exists = next.tripGear.some(function (g) {
+        return g && !g.deleted && g.tripId === trip.id && g.assetId === asset.id;
+      });
+      if (exists) return;
+      var gear = {
+        id: uid(),
+        tripId: trip.id,
+        assetId: asset.id,
+        assetName: asset.name,
+        source: '模板带入',
+        planned: !!item.required,
+        actualCarry: null,
+        actualUse: null,
+        useIncrement: 1,
+        notes: item.notes || '',
+        updatedAt: now,
+        deleted: false
+      };
+      if (trip.costModel === 2) {
+        glV2NormalizeGear(gear, trip.members, { uid: uid, now: now });
+      }
+      next.tripGear.push(gear);
+      added++;
+    });
+    trip.templateMisses = misses;
+    trip.templateAdded = added;
+    trip.updatedAt = now;
+    return { added: added, misses: misses };
+  }
+
+  /* 阶段3 B1：新建/编辑 v2 行程。门禁只决定新建；已有 v2 路由不受门禁影响 */
+  function saveTripEditorV2(e, existing) {
+    e.preventDefault();
+    var f = $('#trip-form');
+    if (!f) return;
+    var el = f.elements;
+    var name = String(el.name.value || '').trim();
+    var start = el.startDate.value;
+    var end = el.endDate.value;
+    if (!name) { toast('请填写行程名称'); el.name.focus(); return; }
+    if (!start || !end) { toast('请选择出发和返回日期'); return; }
+    if (end < start) { toast('返回日期不能早于出发日期'); return; }
+
+    var prevStatus = existing ? existing.status : '计划中';
+    var selectedStatus = el.status.value;
+    var needConfirm = false;
+    if (existing && prevStatus === '已完成' && selectedStatus !== '已完成' &&
+        usageForTrip(existing.id).length) {
+      if (!window.confirm('改成未完成不会自动删除已经生成的使用记录。需要撤销请在行程详情里操作。继续吗？')) return;
+    }
+    if (selectedStatus === '已完成' && prevStatus !== '已完成') {
+      selectedStatus = '进行中';
+      needConfirm = true;
+    }
+    var rollbackCancel = false;
+    if (existing && selectedStatus === '已取消' && prevStatus !== '已取消' &&
+        usageForTrip(existing.id).length) {
+      if (window.confirm('这个行程已经生成过使用记录，要一起回滚吗？')) rollbackCancel = true;
+    }
+
+    var now = Date.now();
+    var apply = el.applyTemplate && el.applyTemplate.checked;
+    var tpl = (apply && el.templateId.value)
+      ? (DB.templates || []).find(function (x) { return x.id === el.templateId.value && !x.deleted; })
+      : null;
+    var newTripId = '';
+    var isNew = !existing;
+    var ok = v2CommitChange(function (next) {
+      var trip;
+      if (isNew) {
+        trip = glStage3NewTrip({
+          uid: uid,
+          now: now,
+          name: name,
+          type: el.type.value,
+          status: selectedStatus,
+          startDate: start,
+          endDate: end,
+          location: String(el.location.value || '').trim(),
+          route: String(el.route.value || '').trim(),
+          weather: String(el.weather.value || '').trim(),
+          notes: String(el.notes.value || '').trim()
+        });
+        next.trips.unshift(trip);
+        newTripId = trip.id;
+      } else {
+        trip = null;
+        for (var i = 0; i < (next.trips || []).length; i++) {
+          if (next.trips[i] && next.trips[i].id === existing.id) { trip = next.trips[i]; break; }
+        }
+        if (!trip) throw new Error('行程不存在');
+        trip.name = name;
+        trip.startDate = start;
+        trip.endDate = end;
+        trip.type = el.type.value;
+        trip.location = String(el.location.value || '').trim();
+        trip.route = String(el.route.value || '').trim();
+        trip.weather = String(el.weather.value || '').trim();
+        trip.notes = String(el.notes.value || '').trim();
+        trip.status = selectedStatus;
+        trip.companions = Array.isArray(trip.members) ? trip.members.length : 1;
+        trip.updatedAt = now;
+      }
+      if (tpl) applyTemplateToTripTo(next, trip, tpl);
+      if (rollbackCancel) {
+        (next.usage || []).forEach(function (u) {
+          if (u && !u.deleted && u.tripId === trip.id) {
+            u.deleted = true;
+            u.updatedAt = now;
+          }
+        });
+        (next.tripGear || []).forEach(function (g) {
+          if (g && !g.deleted && g.tripId === trip.id) {
+            g.actualUse = false;
+            g.updatedAt = now;
+          }
+        });
+      }
+    });
+    if (!ok) return;
+    var finalId = newTripId || (existing ? existing.id : '');
+    closeSheet('#trip-editor-sheet');
+    renderTrips();
+    renderStats();
+    if (finalId) openTrip(finalId);
+    if (needConfirm && finalId) openTripConfirm(finalId);
+  }
+
   function saveTripEditor(e) {
     e.preventDefault();
+    var stage3Existing = state.tripEditingId
+      ? (DB.trips || []).find(function (t) { return t.id === state.tripEditingId; })
+      : null;
+    var stage3Model = stage3Existing
+      ? glStage3TripModel(stage3Existing.costModel)
+      : (STAGE3_V2_CREATE ? 2 : 1);
+    if (stage3Existing && stage3Model === 99) {
+      toast('此行程来自更新版本，请升级客户端后再保存');
+      return;
+    }
+    if (stage3Model === 2) {
+      saveTripEditorV2(e, stage3Existing);
+      return;
+    }
     var f = $('#trip-form');
     var el = f.elements;
     var name = String(el.name.value || '').trim();
@@ -6509,6 +8305,10 @@
     trip.lodgingCost = num(el.lodgingCost.value);
     trip.otherCost = num(el.otherCost.value);
     trip.companions = Math.max(0, Math.floor(num(el.companions.value)));
+    /* v2 的 companions 是兼容字段，必须始终等于成员数 */
+    if (existing && existing.costModel === 2) {
+      trip.companions = Array.isArray(trip.members) ? trip.members.length : trip.companions;
+    }
     trip.notes = String(el.notes.value || '').trim();
     trip.status = selectedStatus;
     trip.updatedAt = now;
@@ -6601,9 +8401,2082 @@
     openSheet('#trip-sheet');
   }
 
+  function currentV2Trip() {
+    var t = tripById(state.tripId);
+    return (t && glStage3TripModel(t.costModel) === 2) ? t : null;
+  }
+
+  function openTripMemberEditor(memberId) {
+    var t = currentV2Trip();
+    if (!t) { toast('当前行程不是 v2 行程'); return; }
+    var id = memberId == null ? '' : String(memberId);
+    if (id) {
+      var member = (t.members || []).find(function (m) { return m && String(m.id) === id; });
+      if (!member) return;
+      if (member.self) { toast('“我”固定，不能改名'); return; }
+    }
+    state.tripMemberEditingId = id || null;
+    var f = $('#member-form');
+    if (!f) return;
+    $('#trip-member-title').textContent = id ? '修改成员' : '添加同行者';
+    f.elements.name.value = id ? memberNameOf(t, id) : '';
+    openSheet('#trip-member-sheet');
+    setTimeout(function () { try { f.elements.name.focus(); } catch (e) {} }, 80);
+  }
+
+  function saveTripMember(e) {
+    e.preventDefault();
+    var t = currentV2Trip();
+    if (!t) return;
+    var f = $('#member-form');
+    if (!f) return;
+    var name = glStage3MemberName(f.elements.name.value);
+    if (!name) { toast('请填写成员姓名'); f.elements.name.focus(); return; }
+    var editingId = state.tripMemberEditingId;
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      if (!Array.isArray(trip.members)) trip.members = [];
+      if (editingId) {
+        var member = trip.members.find(function (m) { return m && String(m.id) === String(editingId); });
+        if (!member) throw new Error('成员不存在');
+        if (member.self) throw new Error('“我”固定，不能改名');
+        member.name = name;
+      } else {
+        var id = uid();
+        while (glStage3MemberIdExists(trip.members, id)) id = uid();
+        trip.members.push({ id: id, name: name });
+      }
+      trip.companions = trip.members.length;
+      trip.updatedAt = Date.now();
+    });
+    if (!ok) return;
+    closeSheet('#trip-member-sheet');
+    renderTripDetail();
+    renderTrips();
+  }
+
+  function renderMemberBlockList(t, member, refs) {
+    var title = $('#trip-member-block-title');
+    if (title) {
+      title.textContent = '「' + (member.name || '成员') + '」被 ' + refs.length + ' 处引用，不能删除';
+    }
+    var box = $('#trip-member-block-list');
+    if (!box) return;
+    box.innerHTML = refs.map(function (r) {
+      return '<div class="member-block-row"><b>' +
+        esc(r.type === 'expense' ? '费用' : '装备') + '：' + esc(r.name || '') + '</b>' +
+        '<span class="member-block-type">' + esc(r.tripName || '') + '</span></div>';
+    }).join('');
+  }
+
+  function deleteTripMember(memberId) {
+    var t = currentV2Trip();
+    if (!t) return;
+    var id = memberId == null ? '' : String(memberId);
+    var member = (t.members || []).find(function (m) { return m && String(m.id) === id; });
+    if (!member) return;
+    if (member.self) { toast('“我”固定，不能删除'); return; }
+    var refs = glV2MemberRefs([t], DB.tripGear, id);
+    if (refs.length) {
+      renderMemberBlockList(t, member, refs);
+      openSheet('#trip-member-block-sheet');
+      return;
+    }
+    if (!window.confirm('删除成员「' + (member.name || '') + '」？')) return;
+    var now = Date.now();
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      trip.members = (trip.members || []).filter(function (m) {
+        return !m || String(m.id) !== id;
+      });
+      trip.companions = trip.members.length;
+      trip.updatedAt = now;
+    });
+    if (!ok) return;
+    renderTripDetail();
+    renderTrips();
+  }
+
+  function memberNameOf(t, id) {
+    var members = (t && t.members) || [];
+    for (var i = 0; i < members.length; i++) {
+      if (members[i] && String(members[i].id) === String(id)) {
+        return String(members[i].name || '成员');
+      }
+    }
+    return '';
+  }
+
+  function renderTripMembersV2(t) {
+    var members = Array.isArray(t.members) ? t.members : [];
+    var html = members.map(function (m, idx) {
+      var name = m.name || ('成员' + (idx + 1));
+      var self = !!m.self;
+      return '<span class="member-chip' + (self ? ' self' : '') + '">' +
+        '<span class="member-name">' + esc(name) + '</span>' +
+        (self ? '' :
+          '<button class="member-op" type="button" data-trip-member-edit="' + esc(m.id) + '" title="改名">✎</button>' +
+          '<button class="member-op danger" type="button" data-trip-member-del="' + esc(m.id) + '" title="删除">×</button>') +
+        '</span>';
+    }).join('');
+    return '<div class="trip-members">' + html +
+      '<button class="member-add" type="button" data-trip-member-add="1">＋ 添加同行者</button></div>';
+  }
+
+  /* 阶段3 B2-1：费用只读清单。只读，不写 DB。 */
+  function expenseModeLabel(ex) {
+    if (!ex || typeof ex !== 'object') return '费用';
+    if (ex.mode === 'personal') return '个人承担';
+    if (ex.mode === 'sharedMembers') return '指定人员均摊';
+    if (ex.mode === 'actual') return '按人员实际金额';
+    if (ex.mode === 'custom') return ex.customType === 'ratio' ? '自定义比例' : '自定义金额';
+    return '承担方式无效';
+  }
+
+  function expenseShareEntries(t, shares) {
+    var out = [], seen = Object.create(null);
+    var members = (t && Array.isArray(t.members)) ? t.members : [];
+    members.forEach(function (m) {
+      if (!m || m.id == null) return;
+      var id = String(m.id);
+      if (!Object.prototype.hasOwnProperty.call(shares, id)) return;
+      out.push({ id: id, name: m.name || '成员', cents: shares[id] });
+      seen[id] = 1;
+    });
+    Object.keys(shares || {}).forEach(function (id) {
+      if (seen[id]) return;
+      out.push({ id: id, name: '成员不存在', cents: shares[id] });
+    });
+    return out;
+  }
+
+  function expenseShareLine(t, ex, shares) {
+    var entries = expenseShareEntries(t, shares);
+    if (!entries.length) return '无分摊';
+    var allSame = true;
+    for (var i = 1; i < entries.length; i++) {
+      if (entries[i].cents !== entries[0].cents) { allSame = false; break; }
+    }
+    if (ex && ex.mode === 'sharedMembers' && allSame) {
+      var names = entries.map(function (e) { return esc(e.name); }).join(' / ');
+      return names + ' · 各 ' + cash(entries[0].cents / 100);
+    }
+    return entries.map(function (e) {
+      return esc(e.name) + ' ' + cash(e.cents / 100);
+    }).join(' · ');
+  }
+
+  function expenseIssueText(issues) {
+    var labels = {
+      bad_expense: '费用记录无效',
+      bad_amount: '金额无效',
+      amount_overflow: '金额超出可记录范围',
+      bad_mode: '承担方式无效',
+      no_participant: '未选择参与人',
+      unknown_member: '引用了不存在的成员',
+      unknown_payer: '付款人不存在',
+      actual_sum_mismatch: '实际明细合计与总额不一致',
+      custom_amount_mismatch: '自定义金额合计与总额不一致',
+      custom_ratio_mismatch: '自定义比例合计不是 100%',
+      participant_actual_mismatch: '参与人列表与明细成员不一致',
+      participant_custom_mismatch: '参与人列表与分摊明细不一致',
+      bad_ratio: '比例无效',
+      bad_custom_type: '自定义分摊类型无效'
+    };
+    var parts = [], seen = Object.create(null);
+    (issues || []).forEach(function (it) {
+      if (!it || !it.code || seen[it.code]) return;
+      seen[it.code] = 1;
+      var text = labels[it.code] || it.code;
+      if (it.diffCents && it.diffCents !== 0) {
+        text += '（' + (it.diffCents < 0 ? '明细少 ' : '明细多 ') +
+          cash(Math.abs(it.diffCents) / 100) + '）';
+      } else if (it.diffBp && it.diffBp !== 0) {
+        text += '（比例' + (it.diffBp < 0 ? '少 ' : '多 ') +
+          (Math.abs(it.diffBp) / 100).toFixed(2) + '%）';
+      }
+      parts.push(text);
+    });
+    return parts.slice(0, 3).join('；');
+  }
+
+  function expenseAmountText(ex) {
+    if (!ex || !glIsCents(ex.amountCents)) return '金额异常';
+    return cash(ex.amountCents / 100);
+  }
+
+  function renderTripExpenseList(t, tc) {
+    var expenses = (t && Array.isArray(t.expenses)) ? t.expenses : [];
+    var active = expenses.filter(function (ex) { return ex && !ex.deleted; });
+    if (!active.length) {
+      return '<div class="trip-empty-inline">还没有费用记录。</div>';
+    }
+    var invalidKeys = Object.create(null);
+    (tc && Array.isArray(tc.invalidExpenses) ? tc.invalidExpenses : []).forEach(function (k) {
+      if (k != null) invalidKeys[String(k)] = 1;
+    });
+    var memberIds = (t && Array.isArray(t.members)) ? t.members.map(function (m) {
+      return m && m.id != null ? String(m.id) : '';
+    }).filter(Boolean) : [];
+    return active.map(function (ex) {
+      var key = String(ex.id || ex.title || '');
+      var invalid = !!invalidKeys[key];
+      var issues = glExpenseIssues(ex, memberIds);
+      var shares = null;
+      if (!invalid) {
+        var r = glExpenseShares(ex);
+        if (r && r.ok && r.shares) shares = r.shares;
+      }
+      var reason = invalid ? expenseIssueText(issues) : '';
+      if (invalid && !reason) reason = '分摊计算失败或数据异常';
+      var warnText = invalid ? '' : expenseIssueText(issues.filter(function (it) {
+        return it && it.level === 'warn';
+      }));
+      var payer = ex.payerId ? (memberNameOf(t, ex.payerId) || '成员不存在') : '未记录';
+      var modeText = expenseModeLabel(ex);
+      if (ex.mode === 'personal') {
+        modeText += ' · ' + (memberNameOf(t, ex.ownerId) || '承担人不存在');
+      }
+      var shareLine = invalid ? '' : (ex.mode === 'personal' ? '' : (shares ? expenseShareLine(t, ex, shares) : '分摊数据异常'));
+      var editable = !invalid && issues.length === 0 && !!ex.id;
+      return '<div class="trip-expense-row' + (invalid ? ' invalid' : '') + '">' +
+        '<div class="trip-expense-main">' +
+          '<div class="trip-expense-title">' +
+            '<span class="trip-expense-cat">' + esc(ex.cat || '其他') + '</span>' +
+            '<span>' + esc(ex.title || '未命名费用') + '</span>' +
+            (ex.estimated ? '<span class="trip-expense-badge">旧数据估算</span>' : '') +
+            (invalid ? '<span class="trip-expense-badge invalid">未计入</span>' : '') +
+          '</div>' +
+          '<div class="trip-expense-meta">' + esc(modeText) +
+            ' · 付款人：' + esc(payer) +
+            (shareLine ? ' · ' + shareLine : '') +
+          '</div>' +
+          (invalid ? '<div class="trip-expense-reason">' + reason + '</div>' : '') +
+          (!invalid && warnText ? '<div class="trip-expense-reason warn">提示：' + warnText + '</div>' : '') +
+        '</div>' +
+        '<div class="trip-expense-amount' + (invalid ? ' invalid' : '') + '">' +
+          expenseAmountText(ex) +
+        '</div>' +
+        (issues.length > 0 && ex.id ? '<button class="trip-expense-edit" type="button" data-expense-repair="' +
+          esc(ex.id) + '" title="修复">修复</button>' :
+          (editable ? '<button class="trip-expense-edit" type="button" data-trip-expense-edit="' +
+            esc(ex.id) + '" title="编辑">›</button>' : '')) +
+      '</div>';
+    }).join('');
+  }
+
+  /* 阶段3 B2-2：费用表单、校验与原子保存。 */
+  var expenseSaving = false;
+
+  function expenseMemberIds(t) {
+    return glV2MemberIds((t && t.members) || []);
+  }
+
+  function expenseIdExists(trips, id) {
+    var sid = id == null ? '' : String(id);
+    if (!sid) return false;
+    var list = Array.isArray(trips) ? trips : [];
+    for (var i = 0; i < list.length; i++) {
+      var exs = (list[i] && Array.isArray(list[i].expenses)) ? list[i].expenses : [];
+      for (var j = 0; j < exs.length; j++) {
+        if (exs[j] && String(exs[j].id) === sid) return true;
+      }
+    }
+    return false;
+  }
+
+  function newExpenseId() {
+    var id = uid();
+    while (expenseIdExists(DB.trips, id)) id = uid();
+    return id;
+  }
+
+  function expenseYuan(cents) {
+    return glIsCents(cents) ? (cents / 100).toFixed(2) : '';
+  }
+
+  function expenseDraftFromExpense(t, ex) {
+    var members = (t && Array.isArray(t.members)) ? t.members : [];
+    var ids = expenseMemberIds(t);
+    var selfId = glV2SelfId(members) || ids[0] || '';
+    var draft = {
+      id: String(ex.id || newExpenseId()),
+      title: ex.title || '',
+      cat: EXPENSE_CATS.indexOf(ex.cat) >= 0 ? ex.cat : '其他',
+      sub: EXPENSE_SUBS.indexOf(ex.sub) >= 0 ? ex.sub : '其他',
+      amountYuan: glIsCents(ex.amountCents) ? expenseYuan(ex.amountCents) : '',
+      mode: ['personal', 'sharedMembers', 'actual', 'custom'].indexOf(ex.mode) >= 0 ? ex.mode : 'sharedMembers',
+      ownerId: ex.ownerId && ids.indexOf(String(ex.ownerId)) >= 0 ? String(ex.ownerId) : selfId,
+      participants: {},
+      actual: {},
+      customType: ex.customType === 'ratio' ? 'ratio' : 'amount',
+      customAmount: {},
+      customRatio: {},
+      payerId: ex.payerId && ids.indexOf(String(ex.payerId)) >= 0 ? String(ex.payerId) : '',
+      notes: ex.notes || '',
+      source: ex.source || 'manual',
+      estimated: !!ex.estimated,
+      estimateNote: ex.estimateNote || '',
+      createdAt: Number(ex.createdAt) || Date.now()
+    };
+    (Array.isArray(ex.participantIds) ? ex.participantIds : []).forEach(function (id) {
+      if (id != null && ids.indexOf(String(id)) >= 0) draft.participants[String(id)] = true;
+    });
+    Object.keys(ex.actualCents || {}).forEach(function (id) {
+      if (ids.indexOf(String(id)) >= 0) {
+        draft.actual[String(id)] = expenseYuan(ex.actualCents[id]);
+        draft.participants[String(id)] = true;
+      }
+    });
+    Object.keys(ex.customCents || {}).forEach(function (id) {
+      if (ids.indexOf(String(id)) >= 0) {
+        draft.customAmount[String(id)] = expenseYuan(ex.customCents[id]);
+        draft.participants[String(id)] = true;
+      }
+    });
+    Object.keys(ex.customRatiosBp || {}).forEach(function (id) {
+      if (ids.indexOf(String(id)) >= 0) {
+        draft.customRatio[String(id)] = (Number(ex.customRatiosBp[id]) / 100).toFixed(2);
+        draft.participants[String(id)] = true;
+      }
+    });
+    if (!Object.keys(draft.participants).length) {
+      ids.forEach(function (id) { draft.participants[id] = true; });
+    }
+    return draft;
+  }
+
+  function newExpenseDraft(t) {
+    var ids = expenseMemberIds(t);
+    var participants = {};
+    ids.forEach(function (id) { participants[id] = true; });
+    return {
+      id: newExpenseId(),
+      title: '',
+      cat: '其他',
+      sub: '其他',
+      amountYuan: '',
+      mode: 'sharedMembers',
+      ownerId: glV2SelfId((t && t.members) || []) || ids[0] || '',
+      participants: participants,
+      actual: {},
+      customType: 'amount',
+      customAmount: {},
+      customRatio: {},
+      payerId: '',
+      notes: '',
+      source: 'manual',
+      estimated: false,
+      estimateNote: '',
+      createdAt: Date.now()
+    };
+  }
+
+  function syncExpenseDraftFromForm(mode, customType) {
+    var d = state.tripExpenseDraft;
+    var f = $('#expense-form');
+    if (!d || !f) return d;
+    var el = f.elements;
+    d.title = el.title ? el.title.value : d.title;
+    d.cat = el.cat ? el.cat.value : d.cat;
+    d.sub = el.sub ? el.sub.value : d.sub;
+    d.amountYuan = el.amount ? el.amount.value : d.amountYuan;
+    d.payerId = el.payerId ? el.payerId.value : '';
+    d.notes = el.notes ? el.notes.value : '';
+    var ownerEl = f.querySelector('[data-exp-owner]');
+    if (ownerEl) d.ownerId = ownerEl.value;
+    var ct = f.querySelector('input[name="customType"]:checked');
+    if (ct) d.customType = ct.value;
+    var readType = customType || d.customType;
+    if (mode === 'sharedMembers') {
+      d.participants = {};
+      $$('[data-exp-participant]', f).forEach(function (cb) {
+        if (cb.checked) d.participants[cb.getAttribute('data-exp-participant')] = true;
+      });
+    } else if (mode === 'actual') {
+      d.actual = {};
+      $$('[data-exp-actual]', f).forEach(function (inp) {
+        var id = inp.getAttribute('data-exp-actual');
+        if (inp.value !== '') d.actual[id] = inp.value;
+      });
+    } else if (mode === 'custom') {
+      if (readType === 'ratio') {
+        d.customRatio = {};
+        $$('[data-exp-custom]', f).forEach(function (inp) {
+          var id = inp.getAttribute('data-exp-custom');
+          if (inp.value !== '') d.customRatio[id] = inp.value;
+        });
+      } else {
+        d.customAmount = {};
+        $$('[data-exp-custom]', f).forEach(function (inp) {
+          var id = inp.getAttribute('data-exp-custom');
+          if (inp.value !== '') d.customAmount[id] = inp.value;
+        });
+      }
+    }
+    return d;
+  }
+
+  function readTripExpenseForm() {
+    var d = state.tripExpenseDraft;
+    return d ? syncExpenseDraftFromForm(d.mode) : null;
+  }
+
+  function renderExpenseModeBody(t, d) {
+    var ids = expenseMemberIds(t);
+    if (d.mode === 'personal') {
+      return '<div class="form-card"><label class="row"><span>承担人</span><select data-exp-owner>' +
+        ids.map(function (id) {
+          var name = memberNameOf(t, id) || '成员';
+          return '<option value="' + esc(id) + '"' + (d.ownerId === id ? ' selected' : '') + '>' + esc(name) + '</option>';
+        }).join('') +
+        '</select></label></div>';
+    }
+    if (d.mode === 'sharedMembers') {
+      return '<div class="form-card"><div class="expense-shared-tools">' +
+        '<button type="button" class="text-btn" data-exp-selectall="1">全选</button>' +
+        '<button type="button" class="text-btn muted" data-exp-clear="1">清空</button>' +
+        '</div><div class="expense-member-list">' +
+        ids.map(function (id) {
+          var name = memberNameOf(t, id) || '成员';
+          return '<label class="expense-member-check"><input type="checkbox" data-exp-participant="' +
+            esc(id) + '"' + (d.participants[id] ? ' checked' : '') + '> ' + esc(name) + '</label>';
+        }).join('') +
+        '</div></div>';
+    }
+    if (d.mode === 'actual') {
+      return '<div class="form-card"><div class="expense-member-list">' +
+        ids.map(function (id) {
+          var name = memberNameOf(t, id) || '成员';
+          return '<label class="row"><span>' + esc(name) + '</span>' +
+            '<input type="number" min="0" step="0.01" inputmode="decimal" data-exp-actual="' +
+            esc(id) + '" value="' + esc(d.actual[id] || '') + '" placeholder="0.00"></label>';
+        }).join('') +
+        '</div><p class="form-tip">总额按明细自动汇总，不需要再填。</p></div>';
+    }
+    if (d.mode === 'custom') {
+      var ratio = d.customType === 'ratio';
+      return '<div class="form-card">' +
+        '<div class="expense-custom-type">' +
+          '<label><input type="radio" name="customType" value="amount"' + (!ratio ? ' checked' : '') + '> 按金额</label>' +
+          '<label><input type="radio" name="customType" value="ratio"' + (ratio ? ' checked' : '') + '> 按比例</label>' +
+        '</div><div class="expense-member-list">' +
+        ids.map(function (id) {
+          var name = memberNameOf(t, id) || '成员';
+          var val = ratio ? (d.customRatio[id] || '') : (d.customAmount[id] || '');
+          return '<label class="row"><span>' + esc(name) + '</span>' +
+            '<input type="number" min="0" step="0.01" inputmode="decimal" data-exp-custom="' +
+            esc(id) + '" value="' + esc(val) + '" placeholder="' + (ratio ? '0.00 %' : '0.00') + '"></label>';
+        }).join('') +
+        '</div><p class="form-tip">' + (ratio ? '比例合计必须为 100%。' : '每人金额合计必须等于实际金额。') + '</p></div>';
+    }
+    return '';
+  }
+
+  function renderTripExpenseEditor() {
+    var t = currentV2Trip();
+    var d = state.tripExpenseDraft;
+    var f = $('#expense-form');
+    if (!t || !d || !f) return;
+    $('#trip-expense-title').textContent = state.tripExpenseEditingId ? '修改费用' : '记一笔';
+    var delRow = $('#expense-delete-row');
+    if (delRow) delRow.classList.toggle('hidden', !state.tripExpenseEditingId);
+    var el = f.elements;
+    el.title.value = d.title || '';
+    el.cat.innerHTML = EXPENSE_CATS.map(function (c) {
+      return '<option value="' + esc(c) + '">' + esc(c) + '</option>';
+    }).join('');
+    el.cat.value = EXPENSE_CATS.indexOf(d.cat) >= 0 ? d.cat : '其他';
+    el.sub.innerHTML = EXPENSE_SUBS.map(function (s) {
+      return '<option value="' + esc(s) + '">' + esc(s) + '</option>';
+    }).join('');
+    el.sub.value = EXPENSE_SUBS.indexOf(d.sub) >= 0 ? d.sub : '其他';
+    var subRow = $('#expense-sub-row');
+    if (subRow) subRow.classList.toggle('hidden', d.cat !== '交通');
+    el.amount.value = d.amountYuan || '';
+    el.amount.readOnly = d.mode === 'actual';
+    el.payerId.innerHTML = '<option value="">未记录</option>' + expenseMemberIds(t).map(function (id) {
+      return '<option value="' + esc(id) + '">' + esc(memberNameOf(t, id) || '成员') + '</option>';
+    }).join('');
+    el.payerId.value = d.payerId || '';
+    el.notes.value = d.notes || '';
+    $$('input[name="mode"]', f).forEach(function (r) {
+      r.checked = r.value === d.mode;
+    });
+    var body = $('#expense-mode-body');
+    if (body) body.innerHTML = renderExpenseModeBody(t, d);
+    updateExpensePreview();
+  }
+
+  function expenseErrorText(err) {
+    var code = err && err.code;
+    var labels = {
+      bad_expense: '费用数据无效',
+      bad_amount: '金额必须大于 0 且不超过上限',
+      amount_overflow: '金额超出可记录范围',
+      bad_mode: '承担方式无效',
+      no_participant: '请选择参与人',
+      unknown_member: '引用了不存在的成员',
+      unknown_payer: '付款人必须是未记录或有效成员',
+      actual_sum_mismatch: '实际明细合计必须等于总额',
+      custom_amount_mismatch: '自定义金额合计必须等于总额',
+      custom_ratio_mismatch: '自定义比例合计必须为 100%',
+      participant_actual_mismatch: '参与人列表与明细成员不一致',
+      participant_custom_mismatch: '参与人列表与分摊明细不一致',
+      bad_ratio: '比例无效',
+      bad_custom_type: '自定义分摊类型无效'
+    };
+    return labels[code] || (err && err.detail) || '费用数据无效';
+  }
+
+  function buildExpenseFromDraft(t, d, now) {
+    var ids = expenseMemberIds(t);
+    var memberSet = Object.create(null);
+    ids.forEach(function (id) { memberSet[id] = true; });
+    var errors = [];
+    function add(msg) {
+      if (msg && errors.indexOf(msg) < 0) errors.push(msg);
+    }
+    var title = String(d.title == null ? '' : d.title).trim();
+    if (!title) add('请填写费用名称');
+    var cat = EXPENSE_CATS.indexOf(d.cat) >= 0 ? d.cat : '';
+    if (!cat) add('请选择费用类别');
+    var sub = '';
+    if (cat === '交通') {
+      sub = EXPENSE_SUBS.indexOf(d.sub) >= 0 ? d.sub : '';
+      if (!sub) add('请选择交通子类');
+    }
+    var mode = ['personal', 'sharedMembers', 'actual', 'custom'].indexOf(d.mode) >= 0 ? d.mode : '';
+    if (!mode) add('请选择承担方式');
+    var amountCents = null;
+    var actualCents = null, customCents = null, customRatiosBp = null;
+    var participantIds = [];
+    var ownerId = '';
+    if (mode === 'actual') {
+      actualCents = {};
+      var sumA = 0, badA = false;
+      ids.forEach(function (id) {
+        var raw = d.actual && d.actual[id];
+        if (raw === '' || raw == null) return;
+        var c = glYuanToCents(raw);
+        if (c == null) { badA = true; return; }
+        actualCents[id] = c;
+        sumA += c;
+      });
+      if (badA) add('明细金额格式不正确');
+      if (!Object.keys(actualCents).length) add('请填写至少一位成员的实际金额');
+      amountCents = sumA;
+      participantIds = Object.keys(actualCents);
+    } else if (mode === 'custom') {
+      if (d.customType === 'ratio') {
+        customRatiosBp = {};
+        var sumBp = 0, badBp = false;
+        ids.forEach(function (id) {
+          var raw = d.customRatio && d.customRatio[id];
+          if (raw === '' || raw == null) return;
+          var n = Number(raw);
+          if (!isFinite(n)) { badBp = true; return; }
+          var bp = Math.round(n * 100);
+          if (!glIsBp(bp)) { badBp = true; return; }
+          customRatiosBp[id] = bp;
+          sumBp += bp;
+        });
+        if (badBp) add('比例格式不正确');
+        if (!Object.keys(customRatiosBp).length) add('请填写至少一位成员的比例');
+        if (sumBp !== 10000) add('自定义比例合计必须为 100%');
+        participantIds = Object.keys(customRatiosBp);
+        amountCents = glYuanToCents(d.amountYuan);
+        if (amountCents == null || amountCents <= 0) add('金额必须大于 0 且不超过上限');
+      } else {
+        customCents = {};
+        var sumC = 0, badC = false;
+        ids.forEach(function (id) {
+          var raw = d.customAmount && d.customAmount[id];
+          if (raw === '' || raw == null) return;
+          var c = glYuanToCents(raw);
+          if (c == null) { badC = true; return; }
+          customCents[id] = c;
+          sumC += c;
+        });
+        if (badC) add('明细金额格式不正确');
+        if (!Object.keys(customCents).length) add('请填写至少一位成员的金额');
+        amountCents = glYuanToCents(d.amountYuan);
+        if (amountCents == null || amountCents <= 0) add('金额必须大于 0 且不超过上限');
+        else if (sumC !== amountCents) add('自定义金额合计必须等于总额');
+        participantIds = Object.keys(customCents);
+      }
+    } else {
+      amountCents = glYuanToCents(d.amountYuan);
+      if (amountCents == null || amountCents <= 0) add('金额必须大于 0 且不超过上限');
+    }
+    if (mode === 'personal') {
+      ownerId = d.ownerId == null ? '' : String(d.ownerId);
+      if (!ownerId || !memberSet[ownerId]) add('请选择有效的承担人');
+    } else if (mode === 'sharedMembers') {
+      participantIds = Object.keys(d.participants || {}).filter(function (id) {
+        return !!d.participants[id];
+      });
+      if (!participantIds.length) add('请选择参与人');
+    }
+    var seen = Object.create(null);
+    participantIds.forEach(function (id) {
+      if (!id || !memberSet[id]) add('参与人不存在');
+      else if (seen[id]) add('参与人重复');
+      else seen[id] = 1;
+    });
+    var payerId = d.payerId == null ? '' : String(d.payerId);
+    if (payerId && (payerId === 'shared' || !memberSet[payerId])) {
+      add('付款人必须是未记录或有效成员');
+    }
+    var expense = {
+      id: d.id || newExpenseId(),
+      title: title,
+      cat: cat || '其他',
+      amountCents: amountCents,
+      payerId: payerId,
+      mode: mode || 'sharedMembers',
+      notes: String(d.notes == null ? '' : d.notes).trim(),
+      source: d.source || 'manual',
+      estimated: !!d.estimated,
+      createdAt: Number(d.createdAt) || now,
+      updatedAt: now,
+      deleted: false
+    };
+    if (cat === '交通') expense.sub = sub;
+    if (d.estimateNote) expense.estimateNote = d.estimateNote;
+    if (mode === 'personal') expense.ownerId = ownerId;
+    if (mode === 'sharedMembers') expense.participantIds = participantIds;
+    if (mode === 'actual') {
+      expense.participantIds = participantIds;
+      expense.actualCents = actualCents;
+    }
+    if (mode === 'custom') {
+      expense.participantIds = participantIds;
+      expense.customType = d.customType === 'ratio' ? 'ratio' : 'amount';
+      if (expense.customType === 'ratio') expense.customRatiosBp = customRatiosBp;
+      else expense.customCents = customCents;
+    }
+    var core = glValidateExpense(expense, ids);
+    if (!core.ok) {
+      core.errors.forEach(function (err) { add(expenseErrorText(err)); });
+    }
+    return { expense: expense, errors: errors };
+  }
+
+  function updateExpensePreview() {
+    var t = currentV2Trip();
+    var d = state.tripExpenseDraft;
+    var f = $('#expense-form');
+    var box = $('#expense-preview');
+    if (!t || !d || !f || !box) return;
+    var built = buildExpenseFromDraft(t, d, Date.now());
+    var ex = built.expense;
+    if (d.mode === 'actual') {
+      var sum = 0;
+      Object.keys(ex.actualCents || {}).forEach(function (id) { sum += ex.actualCents[id]; });
+      f.elements.amount.value = sum > 0 ? expenseYuan(sum) : '';
+      d.amountYuan = f.elements.amount.value;
+    }
+    var shares = null;
+    if (ex.amountCents != null && ex.amountCents > 0) {
+      var r = glExpenseShares(ex);
+      if (r && r.ok && r.shares) shares = r.shares;
+    }
+    var totalText = ex.amountCents != null && ex.amountCents > 0 ? cash(ex.amountCents / 100) : '—';
+    var listHtml = '';
+    if (shares) {
+      listHtml = expenseShareEntries(t, shares).map(function (e) {
+        return esc(e.name) + ' ' + cash(e.cents / 100);
+      }).join(' · ');
+    }
+    var diffHtml = '';
+    if (d.mode === 'actual') {
+      var sumA = 0;
+      Object.keys(ex.actualCents || {}).forEach(function (id) { sumA += ex.actualCents[id]; });
+      diffHtml = '明细合计 ' + cash(sumA / 100);
+    } else if (d.mode === 'custom') {
+      if (d.customType === 'ratio') {
+        var sumBp = 0;
+        Object.keys(ex.customRatiosBp || {}).forEach(function (id) { sumBp += ex.customRatiosBp[id]; });
+        diffHtml = '比例合计 ' + (sumBp / 100).toFixed(2) + '%';
+        if (sumBp !== 10000) {
+          diffHtml += ' · 比例' + (sumBp < 10000 ? '少 ' : '多 ') +
+            (Math.abs(sumBp - 10000) / 100).toFixed(2) + '%';
+        }
+      } else {
+        var sumC = 0;
+        Object.keys(ex.customCents || {}).forEach(function (id) { sumC += ex.customCents[id]; });
+        diffHtml = '明细合计 ' + cash(sumC / 100);
+        if (ex.amountCents != null && sumC !== ex.amountCents) {
+          diffHtml += ' · 明细' + (sumC < ex.amountCents ? '少 ' : '多 ') +
+            cash(Math.abs(sumC - ex.amountCents) / 100);
+        }
+      }
+    }
+    var errHtml = built.errors.length
+      ? '<div class="expense-preview-errors">' + built.errors.slice(0, 5).map(function (x) {
+        return esc(x);
+      }).join('<br>') + '</div>'
+      : '';
+    box.innerHTML =
+      '<div class="expense-preview-head"><span>分摊预览</span><b>' + totalText + '</b></div>' +
+      '<div class="expense-preview-list">' + (listHtml || '填写完整后显示每人金额') + '</div>' +
+      (diffHtml ? '<div class="expense-preview-diff">' + diffHtml + '</div>' : '') +
+      errHtml;
+    var btn = $('#expense-save');
+    if (btn) btn.disabled = built.errors.length > 0;
+  }
+
+  function openTripExpenseEditor(expenseId) {
+    var t = currentV2Trip();
+    if (!t) { toast('当前行程不是 v2 行程'); return; }
+    var ex = null;
+    if (expenseId) {
+      ex = (t.expenses || []).find(function (x) {
+        return x && !x.deleted && String(x.id) === String(expenseId);
+      }) || null;
+      if (!ex) { toast('费用不存在'); return; }
+      if (EXPENSE_CATS.indexOf(ex.cat) < 0 ||
+          (ex.cat === '交通' && EXPENSE_SUBS.indexOf(ex.sub) < 0)) {
+        toast('这笔费用类别异常，修复入口将在 B4 开放');
+        return;
+      }
+      var issues = glExpenseIssues(ex, expenseMemberIds(t));
+      if (issues.length) {
+        toast('这笔费用有异常，修复入口将在 B4 开放');
+        return;
+      }
+    }
+    state.tripExpenseEditingId = ex ? ex.id : null;
+    state.tripExpenseDraft = ex ? expenseDraftFromExpense(t, ex) : newExpenseDraft(t);
+    renderTripExpenseEditor();
+    openSheet('#trip-expense-sheet');
+    setTimeout(function () {
+      var f = $('#expense-form');
+      if (f && f.elements.title) {
+        try { f.elements.title.focus(); } catch (e) {}
+      }
+    }, 80);
+  }
+
+  function saveTripExpense(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    var t = currentV2Trip();
+    if (!t) return;
+    var d = readTripExpenseForm();
+    if (!d) return;
+    var now = Date.now();
+    var built = buildExpenseFromDraft(t, d, now);
+    if (built.errors.length) {
+      updateExpensePreview();
+      toast(built.errors[0]);
+      return;
+    }
+    if (expenseSaving) return;
+    expenseSaving = true;
+    var editingId = state.tripExpenseEditingId;
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      if (!Array.isArray(trip.expenses)) trip.expenses = [];
+      var exp = built.expense;
+      if (editingId) {
+        var idx = -1;
+        for (var j = 0; j < trip.expenses.length; j++) {
+          if (trip.expenses[j] && String(trip.expenses[j].id) === String(editingId)) {
+            idx = j; break;
+          }
+        }
+        if (idx < 0) throw new Error('费用不存在');
+        var old = trip.expenses[idx];
+        exp.id = old.id;
+        exp.createdAt = Number(old.createdAt) || exp.createdAt;
+        if (old.source === 'legacy' || old.estimated) {
+          exp.source = 'legacy';
+          exp.estimated = true;
+          if (old.estimateNote) exp.estimateNote = old.estimateNote;
+        }
+        trip.expenses[idx] = exp;
+      } else {
+        var id = exp.id || uid();
+        while (expenseIdExists(next.trips, id)) id = uid();
+        exp.id = id;
+        trip.expenses.unshift(exp);
+      }
+      trip.updatedAt = now;
+      trip.costUpdatedAt = now;
+      trip.companions = Array.isArray(trip.members) ? trip.members.length : 1;
+    });
+    expenseSaving = false;
+    if (!ok) return;
+    state.tripExpenseEditingId = null;
+    state.tripExpenseDraft = null;
+    closeSheet('#trip-expense-sheet');
+    renderTripDetail();
+    renderTrips();
+    renderStats();
+    toast('费用已保存');
+  }
+
+  function deleteTripExpense(expenseId) {
+    var t = currentV2Trip();
+    if (!t) return;
+    var id = expenseId == null ? '' : String(expenseId);
+    if (!id) return;
+    var ex = (t.expenses || []).find(function (x) {
+      return x && !x.deleted && String(x.id) === id;
+    }) || null;
+    if (!ex) { toast('费用不存在'); return; }
+    if (expenseSaving) return;
+    expenseSaving = true;
+    var now = Date.now();
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      var target = null;
+      for (var j = 0; j < (trip.expenses || []).length; j++) {
+        if (trip.expenses[j] && String(trip.expenses[j].id) === id) {
+          target = trip.expenses[j];
+          break;
+        }
+      }
+      if (!target) throw new Error('费用不存在');
+      target.deleted = true;
+      target.updatedAt = now;
+      trip.updatedAt = now;
+      trip.costUpdatedAt = now;
+    });
+    expenseSaving = false;
+    if (!ok) return;
+    state.tripExpenseEditingId = null;
+    state.tripExpenseDraft = null;
+    closeSheet('#trip-expense-sheet');
+    renderTripDetail();
+    renderTrips();
+    renderStats();
+    toast('费用已删除', {
+      action: '撤销',
+      onAction: function () { restoreTripExpense(t.id, id); }
+    });
+  }
+
+  function restoreTripExpense(tripId, expenseId) {
+    var id = expenseId == null ? '' : String(expenseId);
+    var tid = tripId == null ? '' : String(tripId);
+    if (!id || !tid) return;
+    var t = tripById(tid);
+    if (!t) { toast('行程不存在，无法恢复费用'); return; }
+    var now = Date.now();
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === tid) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      var target = null;
+      for (var j = 0; j < (trip.expenses || []).length; j++) {
+        if (trip.expenses[j] && String(trip.expenses[j].id) === id) {
+          target = trip.expenses[j];
+          break;
+        }
+      }
+      if (!target) throw new Error('费用不存在');
+      target.deleted = false;
+      target.updatedAt = now;
+      trip.updatedAt = now;
+      trip.costUpdatedAt = now;
+    });
+    if (!ok) return;
+    renderTrips();
+    renderStats();
+    if (state.tripId === tid && $('#trip-sheet') && $('#trip-sheet').classList.contains('open')) {
+      renderTripDetail();
+    }
+    toast('费用已恢复');
+  }
+
+  /* 阶段3 B4：异常费用修复 */
+  var expenseRepairDraft = null;
+  var expenseRepairSaving = false;
+
+  function expenseRepairUnknownIds(t, ex) {
+    var ids = expenseMemberIds(t);
+    var valid = Object.create(null);
+    ids.forEach(function (id) { valid[id] = true; });
+    var out = [];
+    function add(id) {
+      var sid = id == null ? '' : String(id);
+      if (sid && !valid[sid] && out.indexOf(sid) < 0) out.push(sid);
+    }
+    if (ex.mode === 'personal') add(ex.ownerId);
+    (Array.isArray(ex.participantIds) ? ex.participantIds : []).forEach(add);
+    Object.keys(ex.actualCents || {}).forEach(add);
+    Object.keys(ex.customCents || {}).forEach(add);
+    Object.keys(ex.customRatiosBp || {}).forEach(add);
+    add(ex.payerId);
+    return out;
+  }
+
+  function expenseRepairDraftFromExpense(t, ex) {
+    var d = {
+      id: String(ex.id || ''),
+      mode: ex.mode,
+      amountCents: glIsCents(ex.amountCents) ? ex.amountCents : null,
+      ownerId: ex.ownerId == null ? '' : String(ex.ownerId),
+      participants: {},
+      actualCents: {},
+      customType: ex.customType === 'ratio' ? 'ratio' : 'amount',
+      customCents: {},
+      customRatiosBp: {},
+      payerId: ex.payerId == null ? '' : String(ex.payerId),
+      unknownIds: [],
+      reassign: {}
+    };
+    (Array.isArray(ex.participantIds) ? ex.participantIds : []).forEach(function (id) {
+      if (id != null) d.participants[String(id)] = true;
+    });
+    Object.keys(ex.actualCents || {}).forEach(function (k) { d.actualCents[k] = ex.actualCents[k]; });
+    Object.keys(ex.customCents || {}).forEach(function (k) { d.customCents[k] = ex.customCents[k]; });
+    Object.keys(ex.customRatiosBp || {}).forEach(function (k) { d.customRatiosBp[k] = ex.customRatiosBp[k]; });
+    d.unknownIds = expenseRepairUnknownIds(t, ex);
+    d.unknownIds.forEach(function (id) { d.reassign[id] = ''; });
+    return d;
+  }
+
+  function expenseRepairMemberOptions(t, selected) {
+    var out = '<option value="">请选择有效成员</option>';
+    expenseMemberIds(t).forEach(function (id) {
+      out += '<option value="' + esc(id) + '"' +
+        (String(selected == null ? '' : selected) === String(id) ? ' selected' : '') + '>' +
+        esc(memberNameOf(t, id) || '成员') + '</option>';
+    });
+    return out;
+  }
+
+  function renderExpenseRepairEditor() {
+    var t = currentV2Trip();
+    var d = expenseRepairDraft;
+    var f = $('#expense-repair-form');
+    if (!t || !d || !f) return;
+    var ex = (t.expenses || []).find(function (x) {
+      return x && !x.deleted && String(x.id) === String(d.id);
+    }) || null;
+    if (!ex) return;
+    var ids = expenseMemberIds(t);
+    var issues = glExpenseIssues(ex, ids);
+    $('#expense-repair-title').textContent = '修复异常费用 · ' + (ex.title || '未命名');
+    $('#expense-repair-summary').innerHTML =
+      '<div class="form-card"><div class="form-section">异常原因</div>' +
+        '<p class="form-tip">' + esc(expenseIssueText(issues) || '数据异常') + '</p>' +
+        '<p class="form-tip">原金额：' + expenseAmountText(ex) + '</p></div>';
+
+    var body = '';
+    body += '<div class="form-section">修复金额</div>' +
+      '<div class="form-card"><label class="row"><span>总额（元）</span>' +
+      '<input id="expense-repair-amount" type="number" min="0" step="0.01" inputmode="decimal" value="' +
+      esc(d.amountCents == null ? '' : expenseYuan(d.amountCents)) + '"></label></div>';
+
+    if (d.mode === 'personal') {
+      body += '<div class="form-section">承担人</div><div class="form-card">' +
+        '<label class="row"><span>承担人</span><select data-repair-owner>' +
+        expenseRepairMemberOptions(t, d.ownerId) + '</select></label></div>';
+    } else if (d.mode === 'sharedMembers') {
+      body += '<div class="form-section">参与人</div><div class="form-card expense-member-list">' +
+        ids.map(function (id) {
+          return '<label class="expense-member-check"><input type="checkbox" data-repair-participant="' +
+            esc(id) + '"' + (d.participants[id] ? ' checked' : '') + '> ' +
+            esc(memberNameOf(t, id) || '成员') + '</label>';
+        }).join('') + '</div>';
+    } else if (d.mode === 'actual') {
+      body += '<div class="form-section">按人员实际金额</div><div class="form-card">' +
+        ids.map(function (id) {
+          return '<label class="row"><span>' + esc(memberNameOf(t, id) || '成员') + '</span>' +
+            '<input type="number" min="0" step="0.01" inputmode="decimal" data-repair-detail="' +
+            esc(id) + '" value="' + esc(d.actualCents[id] == null ? '' : expenseYuan(d.actualCents[id])) + '"></label>';
+        }).join('') + '</div>';
+    } else if (d.mode === 'custom') {
+      body += '<div class="form-section">自定义分摊</div><div class="form-card expense-mode-card">' +
+        '<label class="expense-mode-opt"><input type="radio" name="repairCustomType" value="amount"' +
+          (d.customType !== 'ratio' ? ' checked' : '') + '> 按金额</label>' +
+        '<label class="expense-mode-opt"><input type="radio" name="repairCustomType" value="ratio"' +
+          (d.customType === 'ratio' ? ' checked' : '') + '> 按比例</label></div>';
+      body += '<div class="form-card">' + ids.map(function (id) {
+        var ratio = d.customType === 'ratio';
+        var val = ratio ? (d.customRatiosBp[id] == null ? '' : (d.customRatiosBp[id] / 100).toFixed(2))
+          : (d.customCents[id] == null ? '' : expenseYuan(d.customCents[id]));
+        return '<label class="row"><span>' + esc(memberNameOf(t, id) || '成员') + '</span>' +
+          (ratio
+            ? '<input type="number" min="0" step="0.01" inputmode="decimal" data-repair-ratio="' + esc(id) + '" value="' + esc(val) + '">'
+            : '<input type="number" min="0" step="0.01" inputmode="decimal" data-repair-detail="' + esc(id) + '" value="' + esc(val) + '">') +
+          '</label>';
+      }).join('') + '</div>';
+    }
+
+    body += '<div class="form-card"><div class="expense-shared-tools">' +
+      '<button type="button" class="text-btn" data-repair-basis="detail">以明细为准</button>' +
+      '<button type="button" class="text-btn" data-repair-basis="total">以总额为准</button>' +
+      '</div><p class="form-tip">以总额为准时，请自行填写明细；合计必须等于总额，系统不自动均分。</p></div>';
+
+    if (d.unknownIds.length) {
+      body += '<div class="form-section">未知成员改派</div><div class="form-card">' +
+        d.unknownIds.map(function (id) {
+          var opts = expenseRepairMemberOptions(t, d.reassign[id]);
+          if (String(id) === String(ex.payerId)) {
+            opts += '<option value="__clear__"' + (d.reassign[id] === '__clear__' ? ' selected' : '') +
+              '>清空付款人</option>';
+          }
+          return '<label class="row"><span>未知成员 ' + esc(id) + '</span>' +
+            '<select data-repair-unknown="' + esc(id) + '">' + opts + '</select></label>';
+        }).join('') + '</div>';
+    }
+
+    body += '<div class="form-section">付款人</div><div class="form-card">' +
+      '<label class="row"><span>付款人</span><select data-repair-payer>' +
+      '<option value="">未记录</option>' +
+      expenseMemberIds(t).map(function (id) {
+        return '<option value="' + esc(id) + '"' +
+          (String(d.payerId) === String(id) ? ' selected' : '') + '>' +
+          esc(memberNameOf(t, id) || '成员') + '</option>';
+      }).join('') + '</select></label></div>';
+
+    $('#expense-repair-body').innerHTML = body;
+    updateExpenseRepairPreview();
+  }
+
+  function syncExpenseRepairDraftFromForm() {
+    var d = expenseRepairDraft;
+    var f = $('#expense-repair-form');
+    if (!d || !f) return d;
+    var amount = $('#expense-repair-amount', f);
+    if (amount) d.amountCents = glYuanToCents(amount.value);
+    var owner = $('[data-repair-owner]', f);
+    if (owner) {
+      var ov = owner.value;
+      if (ov || !d.ownerId || d.unknownIds.indexOf(String(d.ownerId)) < 0) d.ownerId = ov;
+    }
+    var payer = $('[data-repair-payer]', f);
+    if (payer) {
+      var pv = payer.value;
+      if (pv || !d.payerId || d.unknownIds.indexOf(String(d.payerId)) < 0) d.payerId = pv;
+    }
+    var ct = f.querySelector('input[name="repairCustomType"]:checked');
+    if (ct) d.customType = ct.value;
+    var keptParticipants = {};
+    d.unknownIds.forEach(function (id) { if (d.participants[id]) keptParticipants[id] = true; });
+    d.participants = keptParticipants;
+    $$('[data-repair-participant]', f).forEach(function (cb) {
+      if (cb.checked) d.participants[cb.getAttribute('data-repair-participant')] = true;
+    });
+    if (d.mode === 'actual') {
+      var keptActual = {};
+      d.unknownIds.forEach(function (id) { if (d.actualCents[id] != null) keptActual[id] = d.actualCents[id]; });
+      d.actualCents = keptActual;
+      $$('[data-repair-detail]', f).forEach(function (inp) {
+        var id = inp.getAttribute('data-repair-detail');
+        var v = glYuanToCents(inp.value);
+        if (inp.value !== '' && v != null) d.actualCents[id] = v;
+      });
+    } else if (d.mode === 'custom') {
+      if (d.customType === 'ratio') {
+        var keptRatios = {};
+        d.unknownIds.forEach(function (id) { if (d.customRatiosBp[id] != null) keptRatios[id] = d.customRatiosBp[id]; });
+        d.customRatiosBp = keptRatios;
+        $$('[data-repair-ratio]', f).forEach(function (inp) {
+          var id = inp.getAttribute('data-repair-ratio');
+          var n = Number(inp.value);
+          if (inp.value !== '' && isFinite(n) && n >= 0) {
+            var bp = Math.round(n * 100);
+            if (glIsBp(bp)) d.customRatiosBp[id] = bp;
+          }
+        });
+      } else {
+        var keptCustom = {};
+        d.unknownIds.forEach(function (id) { if (d.customCents[id] != null) keptCustom[id] = d.customCents[id]; });
+        d.customCents = keptCustom;
+        $$('[data-repair-detail]', f).forEach(function (inp) {
+          var id = inp.getAttribute('data-repair-detail');
+          var v = glYuanToCents(inp.value);
+          if (inp.value !== '' && v != null) d.customCents[id] = v;
+        });
+      }
+    }
+    d.unknownIds.forEach(function (id) {
+      var sel = f.querySelector('[data-repair-unknown="' + id + '"]');
+      if (sel) d.reassign[id] = sel.value;
+    });
+    return d;
+  }
+
+  function buildRepairedExpense(t, d, now) {
+    var errors = [];
+    function fail(msg) { if (msg && errors.indexOf(msg) < 0) errors.push(msg); }
+    var ex = (t.expenses || []).find(function (x) {
+      return x && !x.deleted && String(x.id) === String(d.id);
+    }) || null;
+    if (!ex) return { ok: false, errors: ['费用不存在'], expense: null };
+    var ids = expenseMemberIds(t);
+    var valid = Object.create(null);
+    ids.forEach(function (id) { valid[id] = true; });
+    var map = Object.create(null);
+    d.unknownIds.forEach(function (id) {
+      var to = d.reassign[id];
+      if (to && to !== '__clear__') map[id] = to;
+    });
+    function mapped(id) {
+      var sid = id == null ? '' : String(id);
+      return map[sid] || sid;
+    }
+    var mode = d.mode;
+    var amount = d.amountCents;
+    var owner = '';
+    var participants = [];
+    var actual = null;
+    var customCents = null;
+    var customRatios = null;
+    var seen = Object.create(null);
+    function addParticipant(id, label) {
+      var sid = id == null ? '' : String(id);
+      if (!sid) { fail((label || '参与人') + '存在空 id'); return; }
+      if (!valid[sid]) { fail((label || '参与人') + '不存在：' + sid); return; }
+      if (seen[sid]) { fail((label || '参与人') + '重复：' + sid); return; }
+      seen[sid] = true;
+      participants.push(sid);
+    }
+
+    if (mode === 'personal') {
+      owner = mapped(d.ownerId);
+      if (!owner) fail('请选择有效的承担人');
+      else if (!valid[owner]) fail('承担人不存在：' + owner);
+    } else if (mode === 'sharedMembers') {
+      Object.keys(d.participants).forEach(function (id) { addParticipant(mapped(id)); });
+    } else if (mode === 'actual') {
+      actual = {};
+      Object.keys(d.actualCents).forEach(function (id) {
+        var mk = mapped(id);
+        if (Object.prototype.hasOwnProperty.call(actual, mk)) fail('成员改派后出现重复键：' + mk);
+        else actual[mk] = d.actualCents[id];
+      });
+      Object.keys(actual).forEach(function (id) { addParticipant(id); });
+    } else if (mode === 'custom') {
+      if (d.customType === 'ratio') {
+        customRatios = {};
+        Object.keys(d.customRatiosBp).forEach(function (id) {
+          var mk = mapped(id);
+          if (Object.prototype.hasOwnProperty.call(customRatios, mk)) fail('成员改派后出现重复键：' + mk);
+          else customRatios[mk] = d.customRatiosBp[id];
+        });
+        Object.keys(customRatios).forEach(function (id) { addParticipant(id); });
+      } else {
+        customCents = {};
+        Object.keys(d.customCents).forEach(function (id) {
+          var mk = mapped(id);
+          if (Object.prototype.hasOwnProperty.call(customCents, mk)) fail('成员改派后出现重复键：' + mk);
+          else customCents[mk] = d.customCents[id];
+        });
+        Object.keys(customCents).forEach(function (id) { addParticipant(id); });
+      }
+    } else {
+      fail('承担方式无效');
+    }
+
+    d.unknownIds.forEach(function (id) {
+      if (!d.reassign[id]) fail('请处理未知成员：' + id);
+    });
+
+    var payer = d.payerId == null ? '' : String(d.payerId);
+    if (payer && !valid[payer]) {
+      var choice = d.reassign[payer];
+      if (choice === '__clear__') payer = '';
+      else if (choice) payer = choice;
+      else fail('请处理未知付款人：' + payer);
+    }
+
+    var out = glV2Clone(ex);
+    out.mode = mode;
+    out.amountCents = amount;
+    out.ownerId = owner;
+    out.participantIds = participants;
+    out.payerId = payer;
+    out.updatedAt = now;
+    if (mode === 'actual') {
+      out.actualCents = actual;
+      out.customCents = null;
+      out.customRatiosBp = null;
+    } else if (mode === 'custom') {
+      out.customType = d.customType;
+      out.actualCents = null;
+      out.customCents = customCents;
+      out.customRatiosBp = customRatios;
+    } else {
+      out.actualCents = null;
+      out.customCents = null;
+      out.customRatiosBp = null;
+    }
+
+    var v = glValidateExpense(out, ids);
+    if (!v.ok) v.errors.forEach(function (e) { fail(e.detail || e.code); });
+    glExpenseIssues(out, ids).forEach(function (it) {
+      if (it && it.level === 'block') fail(it.detail || it.code);
+    });
+    return { ok: errors.length === 0, errors: errors, expense: out };
+  }
+
+  function updateExpenseRepairPreview() {
+    var t = currentV2Trip();
+    var d = expenseRepairDraft;
+    var box = $('#expense-repair-preview');
+    if (!t || !d || !box) return;
+    var built = buildRepairedExpense(t, d, Date.now());
+    var html = '<div class="expense-preview-head"><span>修复预览</span><b>' +
+      (built.ok ? '可保存' : '待修复') + '</b></div>';
+    if (built.ok && built.expense) {
+      html += '<div class="expense-preview-list">修复后总额 ' +
+        cash((Number(built.expense.amountCents) || 0) / 100) + '</div>';
+    } else {
+      html += '<div class="expense-preview-errors">' +
+        built.errors.slice(0, 5).map(function (x) { return esc(x); }).join('<br>') + '</div>';
+    }
+    box.innerHTML = html;
+  }
+
+  function openExpenseRepairEditor(exId) {
+    var t = currentV2Trip();
+    if (!t) { toast('当前行程不是 v2 行程'); return; }
+    var ex = (t.expenses || []).find(function (x) {
+      return x && !x.deleted && String(x.id) === String(exId);
+    }) || null;
+    if (!ex) { toast('费用不存在'); return; }
+    var issues = glExpenseIssues(ex, expenseMemberIds(t));
+    if (!issues.length) { toast('这笔费用没有需要修复的异常'); return; }
+    expenseRepairDraft = expenseRepairDraftFromExpense(t, ex);
+    renderExpenseRepairEditor();
+    openSheet('#expense-repair-sheet');
+  }
+
+  function applyExpenseRepairBasis(basis) {
+    var t = currentV2Trip();
+    var d = expenseRepairDraft;
+    if (!t || !d) return;
+    syncExpenseRepairDraftFromForm();
+    if (basis === 'detail') {
+      var sum = null;
+      if (d.mode === 'actual') {
+        sum = 0;
+        Object.keys(d.actualCents).forEach(function (id) { sum += Number(d.actualCents[id]) || 0; });
+      } else if (d.mode === 'custom' && d.customType !== 'ratio') {
+        sum = 0;
+        Object.keys(d.customCents).forEach(function (id) { sum += Number(d.customCents[id]) || 0; });
+      } else if (d.mode === 'custom' && d.customType === 'ratio') {
+        toast('比例模式请直接编辑比例，合计必须为 100%');
+        return;
+      } else {
+        toast('当前承担方式不支持以明细为准');
+        return;
+      }
+      if (!(sum > 0)) { toast('明细金额必须大于 0'); return; }
+      d.amountCents = sum;
+    }
+    renderExpenseRepairEditor();
+  }
+
+  function onExpenseRepairFormInput(ev) {
+    syncExpenseRepairDraftFromForm();
+    if (ev && ev.target && ev.target.name === 'repairCustomType') {
+      renderExpenseRepairEditor();
+      return;
+    }
+    updateExpenseRepairPreview();
+  }
+
+  function saveExpenseRepair(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    var t = currentV2Trip();
+    var d = expenseRepairDraft;
+    if (!t || !d) return;
+    syncExpenseRepairDraftFromForm();
+    var now = Date.now();
+    var built = buildRepairedExpense(t, d, now);
+    if (!built.ok) {
+      updateExpenseRepairPreview();
+      toast(built.errors[0] || '费用数据仍未修复');
+      return;
+    }
+    if (expenseRepairSaving) return;
+    expenseRepairSaving = true;
+    var ok = false;
+    try {
+      ok = v2CommitChange(function (next) {
+        var trip = null;
+        for (var i = 0; i < (next.trips || []).length; i++) {
+          if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+        }
+        if (!trip) throw new Error('行程不存在');
+        var idx = -1;
+        for (var j = 0; j < (trip.expenses || []).length; j++) {
+          if (trip.expenses[j] && String(trip.expenses[j].id) === String(d.id)) { idx = j; break; }
+        }
+        if (idx < 0) throw new Error('费用不存在');
+        var target = trip.expenses[idx];
+        Object.keys(built.expense).forEach(function (k) {
+          if (k !== 'id' && k !== 'createdAt') target[k] = built.expense[k];
+        });
+        target.updatedAt = now;
+        trip.updatedAt = now;
+        trip.costUpdatedAt = now;
+      });
+    } finally {
+      expenseRepairSaving = false;
+    }
+    if (!ok) return;
+    expenseRepairDraft = null;
+    closeSheet('#expense-repair-sheet');
+    renderTripDetail();
+    renderTrips();
+    renderStats();
+    toast('费用已修复');
+  }
+
+  function onExpenseFormInput() {
+    var d = state.tripExpenseDraft;
+    if (!d) return;
+    syncExpenseDraftFromForm(d.mode);
+    updateExpensePreview();
+  }
+
+  function onExpenseFormChange(ev) {
+    var d = state.tripExpenseDraft;
+    if (!d) return;
+    var name = ev.target && ev.target.name;
+    if (name === 'mode') {
+      syncExpenseDraftFromForm(d.mode);
+      d.mode = ev.target.value;
+      renderTripExpenseEditor();
+      return;
+    }
+    if (name === 'cat') {
+      syncExpenseDraftFromForm(d.mode);
+      d.cat = ev.target.value;
+      if (d.cat !== '交通') d.sub = '其他';
+      renderTripExpenseEditor();
+      return;
+    }
+    if (name === 'customType') {
+      var oldType = d.customType;
+      syncExpenseDraftFromForm(d.mode, oldType);
+      d.customType = ev.target.value;
+      renderTripExpenseEditor();
+      return;
+    }
+    syncExpenseDraftFromForm(d.mode);
+    updateExpensePreview();
+  }
+
+  function setExpenseParticipants(checked) {
+    var f = $('#expense-form');
+    if (!f) return;
+    $$('[data-exp-participant]', f).forEach(function (cb) { cb.checked = checked; });
+    syncExpenseDraftFromForm('sharedMembers');
+    updateExpensePreview();
+  }
+
+  /* 阶段3 B3-1：装备承担方式展示/编辑（非重算）。 */
+  var gearCostSaving = false;
+
+  function gearCostAttemptedMissing(g) {
+    return !!(g && g.costSnapshotCents == null &&
+      (g.costSnapshotAt != null || g.costSnapshotSource != null ||
+        g.costSnapshotUnitCents != null || g.costSnapshotUseCount != null));
+  }
+
+  function gearCostModeLabel(mode) {
+    if (mode === 'shared') return '共同承担';
+    if (mode === 'none') return '不计成本';
+    return '个人承担';
+  }
+
+  function gearCostHasUnknownMember(t, g) {
+    if (!g) return false;
+    var ids = expenseMemberIds(t);
+    var set = Object.create(null);
+    ids.forEach(function (id) { set[id] = true; });
+    var mode = g.costMode || 'personal';
+    if (mode === 'personal') {
+      var owner = g.ownerId == null ? '' : String(g.ownerId);
+      return !!owner && !set[owner];
+    }
+    if (mode === 'shared') {
+      var shares = Array.isArray(g.shareIds) ? g.shareIds : [];
+      for (var i = 0; i < shares.length; i++) {
+        if (!set[String(shares[i])]) return true;
+      }
+    }
+    return false;
+  }
+
+  function gearSharesValidMembers(t, shares) {
+    var ids = expenseMemberIds(t);
+    var set = Object.create(null);
+    ids.forEach(function (id) { set[id] = true; });
+    var keys = Object.keys(shares || {});
+    for (var i = 0; i < keys.length; i++) {
+      if (!set[keys[i]]) return false;
+    }
+    return true;
+  }
+
+  function gearShareText(t, g, shares) {
+    var entries = expenseShareEntries(t, shares);
+    if (!entries.length) return '';
+    var mode = (g && g.costMode) || 'personal';
+    if (mode === 'personal') return '承担 · ' + esc(entries[0].name);
+    var allSame = true;
+    for (var i = 1; i < entries.length; i++) {
+      if (entries[i].cents !== entries[0].cents) { allSame = false; break; }
+    }
+    if (allSame) {
+      return entries.map(function (e) { return esc(e.name); }).join(' / ') +
+        ' · 各 ' + cash(entries[0].cents / 100);
+    }
+    return entries.map(function (e) {
+      return esc(e.name) + ' ' + cash(e.cents / 100);
+    }).join(' · ');
+  }
+
+  function gearCostDisplay(t, g) {
+    var mode = (g && g.costMode) || 'personal';
+    if (gearCostAttemptedMissing(g)) {
+      return { html: '快照异常，待专项处理', warn: true };
+    }
+    var snap = g && g.costSnapshotCents;
+    var asset = assetById(g.assetId);
+    var useMode = asset ? useModeOf(asset) : 'trip';
+    if (mode === 'none') {
+      var keep = (snap != null && glIsCents(snap))
+        ? ' · 快照保留 ' + cash(snap / 100) : '';
+      return { html: '不计成本' + keep, warn: false };
+    }
+    if (t.status === '已完成' && g.actualUse !== true) {
+      return {
+        html: '未使用' + (snap != null && glIsCents(snap)
+          ? ' · 快照保留 ' + cash(snap / 100) : ''),
+        warn: false
+      };
+    }
+    if (useMode === 'daily' || useMode === 'none') {
+      return { html: useMode === 'daily' ? '按天折算' : '不统计', warn: false };
+    }
+    if (snap != null && glIsCents(snap)) {
+      var shares = glGearShares(g, snap);
+      var line = shares ? gearShareText(t, g, shares) : '';
+      var validMembers = shares ? gearSharesValidMembers(t, shares) : false;
+      return {
+        html: '本次成本 ' + cash(snap / 100) +
+          (g.costSnapshotEstimated ? '（估算快照）' : '（快照）') +
+          (line ? ' · ' + line : ' · 成员信息不完整'),
+        warn: !shares || !validMembers
+      };
+    }
+    if (snap != null) return { html: '数据不完整（快照异常）', warn: true };
+    if (t.status === '已完成') return { html: '数据不完整（缺快照）', warn: true };
+    return { html: '待完成', warn: false };
+  }
+
+  function gearCostDraftFromGear(t, g) {
+    var mode = g.costMode || 'personal';
+    var d = { id: g.id, mode: mode, ownerId: '', participants: {} };
+    if (mode === 'personal') d.ownerId = g.ownerId || '';
+    if (mode === 'shared') {
+      (g.shareIds || []).forEach(function (id) {
+        if (id != null) d.participants[String(id)] = true;
+      });
+    }
+    return d;
+  }
+
+  function syncGearCostDraftFromForm(mode) {
+    var d = state.tripGearCostDraft;
+    var f = $('#gear-cost-form');
+    if (!d || !f) return d;
+    var selected = f.querySelector('input[name="costMode"]:checked');
+    if (selected) d.mode = selected.value;
+    var owner = f.querySelector('[data-gear-owner]');
+    if (owner) d.ownerId = owner.value;
+    if (mode === 'shared') {
+      d.participants = {};
+      $$('[data-gear-share]', f).forEach(function (cb) {
+        if (cb.checked) d.participants[cb.getAttribute('data-gear-share')] = true;
+      });
+    }
+    if (mode === 'none') {
+      d.ownerId = '';
+      d.participants = {};
+    }
+    return d;
+  }
+
+  function readGearCostForm() {
+    var d = state.tripGearCostDraft;
+    return d ? syncGearCostDraftFromForm(d.mode) : null;
+  }
+
+  function renderGearCostModeBody(t, d) {
+    var ids = expenseMemberIds(t);
+    if (d.mode === 'personal') {
+      return '<div class="form-card"><label class="row"><span>承担人</span>' +
+        '<select data-gear-owner><option value="">请选择</option>' +
+        ids.map(function (id) {
+          return '<option value="' + esc(id) + '"' +
+            (d.ownerId === id ? ' selected' : '') + '>' +
+            esc(memberNameOf(t, id) || '成员') + '</option>';
+        }).join('') +
+        '</select></label></div>';
+    }
+    if (d.mode === 'shared') {
+      return '<div class="form-card"><div class="expense-shared-tools">' +
+        '<button type="button" class="text-btn" data-gear-selectall="1">全选</button>' +
+        '<button type="button" class="text-btn muted" data-gear-clear="1">清空</button>' +
+        '</div><div class="expense-member-list">' +
+        ids.map(function (id) {
+          return '<label class="expense-member-check"><input type="checkbox" data-gear-share="' +
+            esc(id) + '"' + (d.participants[id] ? ' checked' : '') + '> ' +
+            esc(memberNameOf(t, id) || '成员') + '</label>';
+        }).join('') +
+        '</div></div>';
+    }
+    return '<div class="form-card"><p class="form-tip">不计入行程成本；原有成本快照保留，不重算。</p></div>';
+  }
+
+  function renderTripGearCostEditor() {
+    var t = currentV2Trip();
+    var d = state.tripGearCostDraft;
+    var f = $('#gear-cost-form');
+    if (!t || !d || !f) return;
+    var g = (tripGearOf(t.id) || []).find(function (x) {
+      return x && String(x.id) === String(d.id);
+    }) || null;
+    if (!g) return;
+    var title = $('#gear-cost-title');
+    if (title) title.textContent = (g.assetName || '装备') + ' · 承担方式';
+    $$('input[name="costMode"]', f).forEach(function (r) {
+      r.checked = r.value === d.mode;
+    });
+    var body = $('#gear-cost-mode-body');
+    if (body) body.innerHTML = renderGearCostModeBody(t, d);
+    updateGearCostPreview();
+  }
+
+  function buildGearCostChange(t, d) {
+    var ids = expenseMemberIds(t);
+    var memberSet = Object.create(null);
+    ids.forEach(function (id) { memberSet[id] = true; });
+    var errors = [];
+    function add(msg) { if (msg && errors.indexOf(msg) < 0) errors.push(msg); }
+    var mode = d.mode;
+    if (mode !== 'personal' && mode !== 'shared' && mode !== 'none') {
+      add('请选择承担方式');
+      mode = 'personal';
+    }
+    var ownerId = '';
+    var shareIds = [];
+    if (mode === 'personal') {
+      ownerId = d.ownerId == null ? '' : String(d.ownerId);
+      if (!ownerId || !memberSet[ownerId]) add('请选择有效的承担人');
+    } else if (mode === 'shared') {
+      shareIds = Object.keys(d.participants || {}).filter(function (id) {
+        return !!d.participants[id];
+      });
+      if (!shareIds.length) add('请选择至少一位共同承担成员');
+      var seen = Object.create(null);
+      shareIds.forEach(function (id) {
+        if (!memberSet[id]) add('共同承担成员不存在');
+        else if (seen[id]) add('共同承担成员重复');
+        else seen[id] = 1;
+      });
+    }
+    return {
+      ok: !errors.length,
+      errors: errors,
+      fields: { mode: mode, ownerId: ownerId, shareIds: shareIds }
+    };
+  }
+
+  function updateGearCostPreview() {
+    var t = currentV2Trip();
+    var d = state.tripGearCostDraft;
+    var f = $('#gear-cost-form');
+    var box = $('#gear-cost-preview');
+    if (!t || !d || !f || !box) return;
+    var g = (tripGearOf(t.id) || []).find(function (x) {
+      return x && String(x.id) === String(d.id);
+    }) || null;
+    if (!g) return;
+    var built = buildGearCostChange(t, d);
+    var snap = g.costSnapshotCents;
+    var asset = assetById(g.assetId);
+    var useMode = asset ? useModeOf(asset) : 'trip';
+    var inactive = t.status === '已完成' &&
+      (g.actualUse !== true || useMode === 'daily' || useMode === 'none');
+    var text = '';
+    if (gearCostAttemptedMissing(g)) {
+      text = '快照异常，待专项处理；B3-1 禁止保存';
+      built.errors = built.errors.concat(['该装备存在待专项处理的快照异常']);
+    } else if (built.fields.mode === 'none') {
+      text = '不计成本' + (snap != null && glIsCents(snap)
+        ? ' · 快照保留 ' + cash(snap / 100) : '');
+    } else if (inactive) {
+      text = '未实际使用/不统计；只保存承担方式，不生成快照';
+    } else if (snap != null && glIsCents(snap)) {
+      var temp = {
+        costMode: built.fields.mode,
+        ownerId: built.fields.ownerId,
+        shareIds: built.fields.shareIds
+      };
+      var shares = glGearShares(temp, snap);
+      text = '本次成本 ' + cash(snap / 100) + '（快照）' +
+        (shares ? ' · ' + gearShareText(t, temp, shares) : '');
+      if (!shares) built.errors = built.errors.concat(['成员信息不完整']);
+    } else if (snap != null) {
+      text = '快照异常；B3-1 不修改快照';
+    } else if (t.status === '已完成') {
+      text = '缺少快照；B3-1 不生成，重算留 B3-2';
+    } else {
+      text = '待完成；B3-1 不生成快照';
+    }
+    var errHtml = built.errors.length
+      ? '<div class="expense-preview-errors">' + built.errors.slice(0, 5).map(function (x) {
+        return esc(x);
+      }).join('<br>') + '</div>'
+      : '';
+    box.innerHTML =
+      '<div class="expense-preview-head"><span>承担预览</span><b>' +
+        esc(gearCostModeLabel(built.fields.mode)) + '</b></div>' +
+      '<div class="expense-preview-list">' + text + '</div>' +
+      errHtml;
+    var btn = $('#gear-cost-save');
+    if (btn) btn.disabled = !built.ok;
+  }
+
+  function openTripGearCostEditor(gearId) {
+    var t = currentV2Trip();
+    if (!t) { toast('当前行程不是 v2 行程'); return; }
+    var g = (tripGearOf(t.id) || []).find(function (x) {
+      return x && String(x.id) === String(gearId);
+    }) || null;
+    if (!g) { toast('装备不存在'); return; }
+    if (gearCostAttemptedMissing(g)) {
+      toast('该装备存在待专项处理的快照异常，B3-1 暂不能修改承担方式');
+      return;
+    }
+    if (gearCostHasUnknownMember(t, g)) {
+      toast('该装备引用了不存在的成员，修复入口将在 B4 开放');
+      return;
+    }
+    state.tripGearCostEditingId = g.id;
+    state.tripGearCostDraft = gearCostDraftFromGear(t, g);
+    renderTripGearCostEditor();
+    openSheet('#trip-gear-cost-sheet');
+  }
+
+  function b3TargetUsageCheck(usage, tripId, assetId, inc) {
+    var active = (usage || []).filter(function (u) {
+      return u && !u.deleted && u.tripId === tripId && u.assetId === assetId;
+    });
+    if (active.length !== 1) {
+      return {
+        ok: false,
+        reason: active.length
+          ? '目标装备存在多条有效使用记录，暂不能重算'
+          : '目标装备缺少有效使用记录，暂不能重算'
+      };
+    }
+    if (Number(active[0].count) !== inc) {
+      return { ok: false, reason: '目标装备使用次数与计次不一致，暂不能重算' };
+    }
+    return { ok: true, rec: active[0] };
+  }
+
+  function b3NonTargetDuplicateUsage(usage, tripId, targetAssetId) {
+    var seen = Object.create(null);
+    for (var i = 0; i < (usage || []).length; i++) {
+      var u = usage[i];
+      if (!u || u.deleted || u.tripId !== tripId || !u.assetId) continue;
+      if (u.assetId === targetAssetId) continue;
+      if (seen[u.assetId]) return true;
+      seen[u.assetId] = 1;
+    }
+    return false;
+  }
+
+  function applyGearCostFields(target, fields, now) {
+    target.costMode = fields.mode;
+    if (fields.mode === 'personal') {
+      target.ownerId = fields.ownerId;
+      target.shareIds = [];
+    } else if (fields.mode === 'shared') {
+      target.ownerId = '';
+      target.shareIds = fields.shareIds.slice();
+    } else {
+      target.ownerId = '';
+      target.shareIds = [];
+    }
+    target.updatedAt = now;
+  }
+
+  function applyTargetSnapshot(target, unitCents, snapshotCents, inc, now) {
+    target.costSnapshotCents = snapshotCents;
+    target.costSnapshotUnitCents = unitCents;
+    target.costSnapshotUseCount = inc;
+    target.costSnapshotAt = now;
+    target.costSnapshotSource = 'recalc';
+    target.costSnapshotEstimated = false;
+  }
+
+  function saveTripGearCost(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    if (gearCostSaving) return;
+    gearCostSaving = true;
+    try {
+      saveTripGearCostInner();
+    } finally {
+      gearCostSaving = false;
+    }
+  }
+
+  function saveTripGearCostInner() {
+    var t = currentV2Trip();
+    if (!t) return;
+    var d = readGearCostForm();
+    if (!d) return;
+    var g = (tripGearOf(t.id) || []).find(function (x) {
+      return x && String(x.id) === String(d.id);
+    }) || null;
+    if (!g) { toast('装备不存在'); return; }
+    if (gearCostAttemptedMissing(g)) {
+      toast('该装备存在待专项处理的快照异常，B3-1 禁止保存');
+      return;
+    }
+    if (gearCostHasUnknownMember(t, g)) {
+      toast('该装备引用了不存在的成员，B3-1 禁止保存');
+      return;
+    }
+    var built = buildGearCostChange(t, d);
+    if (!built.ok) {
+      updateGearCostPreview();
+      toast(built.errors[0]);
+      return;
+    }
+    if (g.costSnapshotCents != null && !glIsCents(g.costSnapshotCents)) {
+      toast('目标装备快照异常，暂不能重算');
+      return;
+    }
+    var asset = assetById(g.assetId);
+    var useMode = asset ? useModeOf(asset) : 'trip';
+    var inc = Math.max(1, Math.floor(Number(g.useIncrement) || 1));
+    var recalcTarget = g.costMode === 'none' &&
+      built.fields.mode === 'personal' &&
+      t.status === '已完成' &&
+      g.actualUse === true &&
+      useMode === 'trip' &&
+      g.costSnapshotCents == null &&
+      !gearCostAttemptedMissing(g);
+    if (recalcTarget) {
+      var targetUsage = b3TargetUsageCheck(DB.usage, t.id, g.assetId, inc);
+      if (!targetUsage.ok) { toast(targetUsage.reason); return; }
+      if (b3NonTargetDuplicateUsage(DB.usage, t.id, g.assetId)) {
+        toast('其他装备存在重复有效使用记录，请先由 B4 处理');
+        return;
+      }
+      var unit0 = v2ResolveUnitCents(g.assetId, DB.usage);
+      if (unit0 == null) {
+        toast('目标装备单次成本缺失，暂不能重算');
+        return;
+      }
+      var snap0 = glV2SnapshotFromUnit(unit0, inc);
+      if (snap0 == null) {
+        toast('目标装备快照金额超出可记录范围');
+        return;
+      }
+      if (!window.confirm('将按当前单次成本为目标装备生成快照（¥' +
+          (snap0 / 100).toFixed(2) + '）。继续吗？')) return;
+    }
+    var now = Date.now();
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      var target = null;
+      for (var j = 0; j < (next.tripGear || []).length; j++) {
+        if (next.tripGear[j] && String(next.tripGear[j].id) === String(d.id)) {
+          target = next.tripGear[j];
+          break;
+        }
+      }
+      if (!target) throw new Error('装备不存在');
+      if (gearCostAttemptedMissing(target)) {
+        throw new Error('装备存在待专项处理的快照异常');
+      }
+      if (recalcTarget && target.costSnapshotCents != null) {
+        throw new Error('目标装备快照已变化，请重新打开后再试');
+      }
+      if (recalcTarget) {
+        var tu = b3TargetUsageCheck(next.usage, t.id, target.assetId, inc);
+        if (!tu.ok) throw new Error(tu.reason);
+        if (b3NonTargetDuplicateUsage(next.usage, t.id, target.assetId)) {
+          throw new Error('其他装备存在重复有效使用记录');
+        }
+        var unit = v2ResolveUnitCents(target.assetId, next.usage);
+        if (unit == null) throw new Error('目标装备单次成本缺失');
+        var snap = glV2SnapshotFromUnit(unit, inc);
+        if (snap == null) throw new Error('目标装备快照金额超出可记录范围');
+        applyGearCostFields(target, built.fields, now);
+        applyTargetSnapshot(target, unit, snap, inc, now);
+      } else {
+        applyGearCostFields(target, built.fields, now);
+      }
+      trip.updatedAt = now;
+    });
+    if (!ok) return;
+    state.tripGearCostEditingId = null;
+    state.tripGearCostDraft = null;
+    closeSheet('#trip-gear-cost-sheet');
+    renderTripDetail();
+    renderTrips();
+    renderStats();
+    toast(recalcTarget ? '装备快照已重算' : '承担方式已保存');
+  }
+
+  function onGearCostFormChange(ev) {
+    var d = state.tripGearCostDraft;
+    if (!d) return;
+    var name = ev.target && ev.target.name;
+    if (name === 'costMode') {
+      var oldMode = d.mode;
+      syncGearCostDraftFromForm(oldMode);
+      d.mode = ev.target.value;
+      if (d.mode === 'none') {
+        d.ownerId = '';
+        d.participants = {};
+      }
+      renderTripGearCostEditor();
+      return;
+    }
+    syncGearCostDraftFromForm(d.mode);
+    updateGearCostPreview();
+  }
+
+  function setGearCostParticipants(checked) {
+    var f = $('#gear-cost-form');
+    if (!f) return;
+    $$('[data-gear-share]', f).forEach(function (cb) { cb.checked = checked; });
+    syncGearCostDraftFromForm('shared');
+    updateGearCostPreview();
+  }
+
+  function renderTripDetailV2(t) {
+    var gears = tripGearOf(t.id);
+    var plannedGears = gears.filter(function (g) { return g.planned; });
+    var weight = tripWeight(t.id, true);
+    var missingWeight = plannedGears.filter(function (g) {
+      return !assetWeightOf(assetById(g.assetId));
+    }).length;
+    var tc = tripCost(t);
+    var statusCls = TRIP_STATUS_CLASS[t.status] || 'plan';
+    var members = Array.isArray(t.members) ? t.members : [];
+
+    var gearHtml = gears.map(function (g) {
+      var it = assetById(g.assetId);
+      var name = it ? it.name : (g.assetName || '已删除的资产');
+      var w = assetWeightOf(it);
+      var mode = g.costMode || 'personal';
+      var who = '个人承担';
+      if (mode === 'shared') {
+        var names = (g.shareIds || []).map(function (id) {
+          return memberNameOf(t, id) || '成员不存在';
+        });
+        who = names.length ? names.join(' / ') + ' 分摊' : '分摊成员缺失';
+      } else if (mode === 'none') {
+        who = '不计成本';
+      } else {
+        var owner = memberNameOf(t, g.ownerId);
+        who = '承担 · ' + (owner || '成员不存在');
+      }
+      var flags = '';
+      if (t.status === '已完成') {
+        flags = '<div class="trip-flags">' +
+          '<span class="trip-flag ' + (g.actualCarry ? 'on' : '') + '">' +
+            (g.actualCarry ? '已携带' : (g.actualCarry === false ? '未携带' : '携带未确认')) + '</span>' +
+          '<span class="trip-flag use ' + (g.actualUse ? 'on' : '') + '">' +
+            (g.actualUse ? '已使用 ×' + (g.useIncrement || 1) : '未使用') + '</span>' +
+        '</div>';
+      }
+      var cost = gearCostDisplay(t, g);
+      return '<div class="trip-gear-row">' +
+        '<span class="trip-gear-ico" style="background:' + iconBg(it ? it.cat : '') + '">' +
+          iconMarkup(it ? (it.iconImg || it.icon) : '📦') + '</span>' +
+        '<div class="trip-gear-main">' +
+          '<b>' + esc(name) + '</b>' +
+          '<small>' + esc(g.source) + ' · ' + (g.planned ? '计划携带' : '未计划') +
+            (w ? ' · ' + fmtWeight(w) : '') + ' · ' + esc(who) + '</small>' +
+          flags +
+          '<small class="trip-gear-cost' + (cost.warn ? ' warn' : '') + '">' + cost.html + '</small>' +
+        '</div>' +
+        '<div class="trip-gear-side"><b>' + (unitCostOf(it) == null ? '数据不足' : cash(unitCostOf(it))) + '</b><small>单次成本</small></div>' +
+        '<button class="trip-gear-edit" type="button" data-trip-gear-cost="' + esc(g.id) + '" title="修改承担方式">改</button>' +
+        '<button class="trip-gear-x" data-trip-gear-del="' + g.id + '" title="移除">×</button>' +
+      '</div>';
+    }).join('');
+
+    var tripUsage = usageForTrip(t.id);
+    var usageHtml = tripUsage.map(function (u) {
+      var it = assetById(u.assetId);
+      var hist = it && it.deleted ? ' · 资产已删除' : (!it && u.assetId ? ' · 资产不存在' : '');
+      return '<div class="usage-mini">' +
+        '<div class="usage-mini-main"><b>' + esc(it ? it.name : (u.assetName || '已删除的资产')) + '</b>' +
+          '<small>' + fmtDate(u.date) + ' · ×' + (u.count || 1) + (u.notes ? ' · ' + esc(u.notes) : '') +
+            hist + '</small></div>' +
+        '<button class="text-btn danger" data-usage-del="' + u.id + '">撤销</button>' +
+      '</div>';
+    }).join('');
+
+    var meta = [];
+    if (t.location) meta.push('📍 ' + esc(t.location));
+    if (t.weather) meta.push('🌤 ' + esc(t.weather));
+    meta.push('👥 ' + members.length + ' 人');
+    meta.push('🗓 ' + tripDayCount(t) + ' 天');
+
+    var expenseCount = Number(tc.expenseCount) || 0;
+    var invalidCount = Array.isArray(tc.invalidExpenses) ? tc.invalidExpenses.length : 0;
+    var invalidCents = Number(tc.invalidExpenseCents) || 0;
+    var expenseHead = '共 ' + (expenseCount + invalidCount) + ' 笔' +
+      (invalidCount ? ' · 未计入 ' + invalidCount + ' 笔' +
+        (invalidCents ? ' / ' + cash(invalidCents / 100) : '') : '');
+    var costHtml =
+      '<div class="trip-cost-row total"><span>总成本</span><b>' +
+        costText(tc.total, tc.pending) + '</b></div>' +
+      '<div class="trip-cost-row"><span>装备成本</span><b>' +
+        costText(tc.gear, tc.pending) + '</b></div>' +
+      '<div class="trip-cost-row"><span>有效费用</span><b>' + expenseCount + ' 笔</b></div>' +
+      (!tc.complete ? '<p class="trip-cost-note">数据不完整' +
+        (tc.missingGearCount ? '：' + tc.missingGearCount + ' 件装备缺快照' : '') +
+        (invalidCount ? '；未计入费用 ' + invalidCount + ' 笔' +
+          (invalidCents ? ' / ' + cash(invalidCents / 100) : '') : '') +
+        '</p>' : '') +
+      '<p class="trip-cost-note">完整每人统计暂未开放。</p>';
+
+    $('#trip-detail-body').innerHTML =
+      '<div class="trip-hero">' +
+        '<div class="trip-hero-top">' +
+          '<span class="trip-hero-ico">' + (TRIP_TYPE_ICON[t.type] || '🥾') + '</span>' +
+          '<div class="trip-hero-main"><h2>' + esc(t.name) + '</h2>' +
+            '<p>' + tripDatesText(t) + ' · ' + esc(t.type) + '</p></div>' +
+          '<span class="trip-status ' + statusCls + '">' + esc(t.status) + '</span>' +
+        '</div>' +
+        '<div class="trip-hero-meta">' + meta.map(function (m) { return '<span>' + m + '</span>'; }).join('') + '</div>' +
+      '</div>' +
+      '<div class="trip-actions">' +
+        '<button class="trip-act" data-trip-edit="' + t.id + '">✏️ 编辑行程</button>' +
+        ((t.status === '计划中' || t.status === '进行中')
+          ? '<button class="trip-act" data-trip-cancel="' + t.id + '">🚫 取消行程</button>' : '') +
+        '<button class="trip-act danger" data-trip-delete="' + t.id + '">🗑️ 删除行程</button>' +
+      '</div>' +
+      '<div class="trip-section">' +
+        '<div class="trip-section-head"><div><h3>成员</h3><p>共 ' + members.length + ' 人</p></div></div>' +
+        renderTripMembersV2(t) +
+      '</div>' +
+      '<div class="trip-section">' +
+        '<div class="trip-section-head"><div><h3>装备清单</h3><p>共 ' + gears.length + ' 件 · 计划携带 ' +
+          plannedGears.length + ' 件' + (weight ? ' · 计划总重 ' + fmtWeight(weight) : '') + '</p></div>' +
+          '<button class="trip-add-btn" data-trip-add-gear="1">＋ 添加装备</button></div>' +
+        (gearHtml || '<div class="trip-empty-inline">还没有装备。可以套用模板，或从资产里添加。</div>') +
+        (missingWeight ? '<div class="trip-miss">有 ' + missingWeight +
+          ' 件装备还没填重量，计划总重未计入。</div>' : '') +
+      '</div>' +
+      '<div class="trip-section">' +
+        '<div class="trip-section-head"><div><h3>费用</h3><p>' + expenseHead + '</p></div>' +
+          '<button class="trip-add-btn" type="button" data-trip-expense-add="1">＋ 记一笔</button></div>' +
+        costHtml +
+        '<div class="trip-expense-list">' + renderTripExpenseList(t, tc) + '</div>' +
+      '</div>' +
+      (usageHtml ? '<div class="trip-section"><div class="trip-section-head"><div><h3>已生成使用记录</h3>' +
+        '<p>撤销后，资产累计次数会同步回滚</p></div></div>' + usageHtml + '</div>' : '') +
+      ((t.route || t.notes) ? '<div class="trip-section"><div class="trip-section-head"><div><h3>路线与备注</h3></div></div>' +
+        (t.route ? '<p class="trip-text">' + esc(t.route) + '</p>' : '') +
+        (t.notes ? '<p class="trip-text">' + esc(t.notes) + '</p>' : '') + '</div>' : '') +
+      '<div style="height:8px"></div>';
+
+    var main = $('#trip-detail-main');
+    if (main) {
+      main.className = 'btn-main';
+      main.disabled = false;
+      main.removeAttribute('data-trip-start');
+      main.removeAttribute('data-trip-confirm');
+      main.removeAttribute('data-trip-reopen');
+      if (t.status === '计划中') {
+        main.textContent = '开始行程';
+        main.setAttribute('data-trip-start', t.id);
+      } else if (t.status === '进行中') {
+        main.textContent = '完成行程';
+        main.setAttribute('data-trip-confirm', t.id);
+      } else if (t.status === '已完成') {
+        main.textContent = '调整实际使用';
+        main.setAttribute('data-trip-confirm', t.id);
+      } else {
+        main.textContent = '恢复为计划中';
+        main.setAttribute('data-trip-reopen', t.id);
+      }
+    }
+  }
+
+  function renderTripDetailUnknown(t) {
+    $('#trip-detail-body').innerHTML =
+      '<div class="trip-hero">' +
+        '<div class="trip-hero-top">' +
+          '<span class="trip-hero-ico">' + (TRIP_TYPE_ICON[t.type] || '🥾') + '</span>' +
+          '<div class="trip-hero-main"><h2>' + esc(t.name || '未命名行程') + '</h2>' +
+            '<p>' + tripDatesText(t) + '</p></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="trip-readonly"><b>只读保护</b><br>此行程来自更新版本，当前客户端不认识这个数据模型。' +
+        '请升级客户端后再编辑；不要用旧版本覆盖保存。</div>';
+    var main = $('#trip-detail-main');
+    if (main) {
+      main.className = 'btn-main ghost';
+      main.textContent = '只读';
+      main.disabled = true;
+      main.removeAttribute('data-trip-start');
+      main.removeAttribute('data-trip-confirm');
+      main.removeAttribute('data-trip-reopen');
+    }
+    var edit = $('#trip-detail-edit');
+    if (edit) edit.disabled = true;
+  }
+
   function renderTripDetail() {
     var t = tripById(state.tripId);
     if (!t) { closeSheet('#trip-sheet'); return; }
+    var editBtn = $('#trip-detail-edit');
+    if (editBtn) editBtn.disabled = false;
+    var mainBtn = $('#trip-detail-main');
+    if (mainBtn) mainBtn.disabled = false;
+    var stage3Model = glStage3TripModel(t.costModel);
+    if (stage3Model === 2) { renderTripDetailV2(t); return; }
+    if (stage3Model === 99) { renderTripDetailUnknown(t); return; }
     var gears = tripGearOf(t.id);
     var plannedGears = gears.filter(function (g) { return g.planned; });
     var plannedCount = plannedGears.length;
@@ -6738,10 +10611,24 @@
 
   function startTrip(id) {
     var t = tripById(id);
-    if (!t) return;
-    t.status = '进行中';
-    t.updatedAt = Date.now();
-    saveAll();
+    if (!t || glStage3TripModel(t.costModel) === 99) return;
+    var now = Date.now();
+    if (glStage3TripModel(t.costModel) === 2) {
+      var ok = v2CommitChange(function (next) {
+        var trip = null;
+        for (var i = 0; i < (next.trips || []).length; i++) {
+          if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+        }
+        if (!trip) throw new Error('行程不存在');
+        trip.status = '进行中';
+        trip.updatedAt = now;
+      });
+      if (!ok) return;
+    } else {
+      t.status = '进行中';
+      t.updatedAt = now;
+      saveAll();
+    }
     renderTrips();
     renderStats();
     closeSheet('#trip-sheet');
@@ -6750,10 +10637,24 @@
 
   function reopenTrip(id) {
     var t = tripById(id);
-    if (!t) return;
-    t.status = '计划中';
-    t.updatedAt = Date.now();
-    saveAll();
+    if (!t || glStage3TripModel(t.costModel) === 99) return;
+    var now = Date.now();
+    if (glStage3TripModel(t.costModel) === 2) {
+      var ok = v2CommitChange(function (next) {
+        var trip = null;
+        for (var i = 0; i < (next.trips || []).length; i++) {
+          if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+        }
+        if (!trip) throw new Error('行程不存在');
+        trip.status = '计划中';
+        trip.updatedAt = now;
+      });
+      if (!ok) return;
+    } else {
+      t.status = '计划中';
+      t.updatedAt = now;
+      saveAll();
+    }
     renderTrips();
     renderStats();
     closeSheet('#trip-sheet');
@@ -6775,9 +10676,47 @@
     saveAll();
   }
 
+  /* 阶段2：v2 取消。回滚可选；快照一律保留；单次保存失败整体恢复 */
+  function cancelTripV2(t) {
+    var rollback = false;
+    if (usageForTrip(t.id).length) {
+      if (window.confirm('这个行程已经生成过使用记录，要一起回滚吗？')) rollback = true;
+    }
+    var now = Date.now();
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      trip.status = '已取消';
+      trip.updatedAt = now;
+      if (rollback) {
+        (next.usage || []).forEach(function (u) {
+          if (u && !u.deleted && u.tripId === t.id) {
+            u.deleted = true;
+            u.updatedAt = now;
+          }
+        });
+        (next.tripGear || []).forEach(function (g) {
+          if (g && !g.deleted && g.tripId === t.id) {
+            g.actualUse = false;
+            g.updatedAt = now;
+          }
+        });
+      }
+    });
+    if (!ok) return;
+    renderTrips();
+    renderStats();
+    openTrip(t.id);
+    toastIfSaved('行程已取消');
+  }
+
   function cancelTrip(id) {
     var t = tripById(id);
-    if (!t) return;
+    if (!t || glStage3TripModel(t.costModel) === 99) return;
+    if (t.costModel === 2) { cancelTripV2(t); return; }
     if (usageForTrip(id).length) {
       if (window.confirm('这个行程已经生成过使用记录，要一起回滚吗？')) rollbackTripUsage(id);
     }
@@ -6790,9 +10729,83 @@
     toastIfSaved('行程已取消');
   }
 
+  /* 阶段2：v2 移除装备。只软删除并撤 usage；快照保留，撤销可恢复 */
+  function removeTripGearV2(g) {
+    var rec = null;
+    (DB.usage || []).forEach(function (u) {
+      if (!rec && u && !u.deleted && u.tripId === g.tripId && u.assetId === g.assetId) rec = u;
+    });
+    var recId = rec ? rec.id : '';
+    var prevUse = !!g.actualUse;
+    var now = Date.now();
+    var ok = v2CommitChange(function (next) {
+      var ng = null;
+      for (var i = 0; i < (next.tripGear || []).length; i++) {
+        if (next.tripGear[i] && next.tripGear[i].id === g.id) { ng = next.tripGear[i]; break; }
+      }
+      if (!ng) throw new Error('装备不存在');
+      (next.usage || []).forEach(function (u) {
+        if (u && !u.deleted && u.tripId === g.tripId && u.assetId === g.assetId) {
+          u.deleted = true;
+          u.updatedAt = now;
+        }
+      });
+      var parentTrip = null;
+      for (var t = 0; t < (next.trips || []).length; t++) {
+        if (next.trips[t] && next.trips[t].id === g.tripId) { parentTrip = next.trips[t]; break; }
+      }
+      if (!parentTrip) throw new Error('行程不存在');
+      parentTrip.updatedAt = now;
+      ng.deleted = true;
+      ng.actualUse = false;
+      ng.updatedAt = now;
+    });
+    if (!ok) return;
+    renderTripDetail();
+    renderTrips();
+    renderStats();
+    toastIfSaved('已从清单移除', {
+      action: '撤销',
+      onAction: function () {
+        var ts = Date.now();
+        var ok2 = v2CommitChange(function (next) {
+          var ng = null;
+          for (var i = 0; i < (next.tripGear || []).length; i++) {
+            if (next.tripGear[i] && next.tripGear[i].id === g.id) { ng = next.tripGear[i]; break; }
+          }
+          if (!ng) throw new Error('装备不存在');
+          var parentTrip = null;
+          for (var t = 0; t < (next.trips || []).length; t++) {
+            if (next.trips[t] && next.trips[t].id === ng.tripId) { parentTrip = next.trips[t]; break; }
+          }
+          if (!parentTrip) throw new Error('行程不存在');
+          parentTrip.updatedAt = ts;
+          ng.deleted = false;
+          ng.actualUse = prevUse;
+          ng.updatedAt = ts;
+          if (recId) {
+            (next.usage || []).forEach(function (u) {
+              if (u && u.id === recId) {
+                u.deleted = false;
+                u.updatedAt = ts;
+              }
+            });
+          }
+        });
+        if (!ok2) return;
+        renderTripDetail();
+        renderTrips();
+        renderStats();
+        toastIfSaved('已恢复这件装备');
+      }
+    });
+  }
+
   function removeTripGear(id) {
     var g = (DB.tripGear || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!g) return;
+    var trip = tripById(g.tripId);
+    if (trip && trip.costModel === 2) { removeTripGearV2(g); return; }
     var rec = (DB.usage || []).find(function (u) {
       return !u.deleted && u.tripId === g.tripId && u.assetId === g.assetId;
     });
@@ -6823,6 +10836,8 @@
   }
 
   function openTripConfirm(id) {
+    var t = tripById(id);
+    if (!t || glStage3TripModel(t.costModel) === 99) return;
     state.confirmTripId = id;
     renderTripConfirm();
     openSheet('#trip-confirm-sheet');
@@ -6859,9 +10874,128 @@
     }).join('') : '<div class="trip-empty-inline">这个行程还没有装备，直接确认也可以完成。</div>';
   }
 
+  /* 阶段2：v2 完成/调整实际使用。快照按 F2 顺序生成；重算必须确认；取消即中止整次保存 */
+  function confirmTripV2(t) {
+    var currentGears = tripGearOf(t.id);
+    var formGears = currentGears.map(function (g) {
+      var carryEl = $('[data-confirm-carry="' + g.id + '"]');
+      var useEl = $('[data-confirm-use="' + g.id + '"]');
+      var incEl = $('[data-confirm-inc="' + g.id + '"]');
+      var carry = carryEl ? carryEl.checked : !!g.actualCarry;
+      var use = useEl ? useEl.checked : !!g.actualUse;
+      if (use) carry = true;
+      var inc = Math.max(1, Math.floor(Number(incEl ? incEl.value : g.useIncrement) || 1));
+      var asset = assetById(g.assetId);
+      var x = glV2Clone(g);
+      x.actualCarry = carry;
+      x.actualUse = use;
+      x.useIncrement = inc;
+      x.assetName = asset ? asset.name : (g.assetName || '');
+      return x;
+    });
+
+    var recalcIds = {}, needsConfirm = false;
+    formGears.forEach(function (g) {
+      if (!g.actualUse) return;
+      var asset = assetById(g.assetId);
+      var useMode = asset ? useModeOf(asset) : 'trip';
+      var d = glV2SnapshotDecision(g, t.status, useMode);
+      if (d.recalc) recalcIds[g.id] = true;
+      if (d.confirm) needsConfirm = true;
+    });
+
+    if (needsConfirm) {
+      if (!window.confirm('这次修改会按当前单次成本和计次重新计算装备成本快照。继续吗？')) return;
+    }
+
+    var now = Date.now();
+    var source = needsConfirm ? 'recalc' : 'complete';
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      var plan = glV2PlanCompletion({
+        trip: trip,
+        gears: formGears,
+        usage: next.usage,
+        now: now,
+        today: trip.endDate || todayStr(),
+        uid: uid,
+        recalcIds: recalcIds,
+        source: source,
+        getUseMode: function (assetId) {
+          var asset = assetById(assetId);
+          return asset ? useModeOf(asset) : 'trip';
+        },
+        getDemo: function (assetId) {
+          var asset = assetById(assetId);
+          return !!(asset && asset.demo);
+        },
+        resolveUnitCents: v2ResolveUnitCents
+      });
+      if (!plan.ok) throw plan.error || new Error('快照计算失败');
+      v2ApplyTripPlan(next, t.id, plan);
+    });
+    if (!ok) return;
+    closeSheet('#trip-confirm-sheet');
+    renderTrips();
+    renderStats();
+    openTrip(t.id);
+    toastIfSaved('行程已完成，使用记录已生成');
+  }
+
+  /* 阶段2：显式重算入口（阶段4 UI 接入；调用前由 UI 负责确认） */
+  function recalcTripSnapshots(tripId) {
+    var t = tripById(tripId);
+    if (!t || t.costModel !== 2 || t.status !== '已完成') return false;
+    var now = Date.now();
+    var recalcIds = {};
+    tripGearOf(tripId).forEach(function (g) { recalcIds[g.id] = true; });
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === tripId) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      var gears = (next.tripGear || []).filter(function (g) {
+        return g && g.tripId === tripId && !g.deleted;
+      });
+      var plan = glV2PlanCompletion({
+        trip: trip,
+        gears: gears,
+        usage: next.usage,
+        now: now,
+        today: trip.endDate || todayStr(),
+        uid: uid,
+        recalcIds: recalcIds,
+        source: 'recalc',
+        getUseMode: function (assetId) {
+          var asset = assetById(assetId);
+          return asset ? useModeOf(asset) : 'trip';
+        },
+        getDemo: function (assetId) {
+          var asset = assetById(assetId);
+          return !!(asset && asset.demo);
+        },
+        resolveUnitCents: v2ResolveUnitCents
+      });
+      if (!plan.ok) throw plan.error || new Error('快照重算失败');
+      v2ApplyTripPlan(next, tripId, plan);
+    });
+    if (ok) {
+      renderTripDetail();
+      renderTrips();
+      renderStats();
+    }
+    return ok;
+  }
+
   function confirmTrip() {
     var t = tripById(state.confirmTripId);
     if (!t) return;
+    if (t.costModel === 2) { confirmTripV2(t); return; }
     var gears = tripGearOf(t.id);
     var now = Date.now();
     gears.forEach(function (g) {
@@ -6990,9 +11124,78 @@
     });
   }
 
+  /* 阶段2：v2 撤销 usage。确认后把该装备排除出本次行程；快照保留；撤销可恢复 */
+  function deleteUsageRecordV2(u, trip) {
+    if (!window.confirm('撤销后，这件装备本次成本会从行程统计中排除（快照保留）。确认撤销？')) return;
+    var now = Date.now();
+    var gearPrev = [];
+    tripGearOf(trip.id).forEach(function (g) {
+      if (g.assetId === u.assetId) gearPrev.push({ id: g.id, actualUse: !!g.actualUse });
+    });
+    var ok = v2CommitChange(function (next) {
+      var nu = null;
+      for (var i = 0; i < (next.usage || []).length; i++) {
+        if (next.usage[i] && next.usage[i].id === u.id) { nu = next.usage[i]; break; }
+      }
+      if (!nu) throw new Error('使用记录不存在');
+      var parentTrip = null;
+      for (var t = 0; t < (next.trips || []).length; t++) {
+        if (next.trips[t] && next.trips[t].id === trip.id) { parentTrip = next.trips[t]; break; }
+      }
+      if (!parentTrip) throw new Error('行程不存在');
+      parentTrip.updatedAt = now;
+      nu.deleted = true;
+      nu.updatedAt = now;
+      (next.tripGear || []).forEach(function (g) {
+        if (g && !g.deleted && g.tripId === trip.id && g.assetId === u.assetId) {
+          g.actualUse = false;
+          g.updatedAt = now;
+        }
+      });
+    });
+    if (!ok) return;
+    refreshUsageViews(u.assetId);
+    toastIfSaved('已撤销这条使用记录', {
+      action: '恢复',
+      onAction: function () {
+        var ts = Date.now();
+        var ok2 = v2CommitChange(function (next) {
+          var nu = null;
+          for (var i = 0; i < (next.usage || []).length; i++) {
+            if (next.usage[i] && next.usage[i].id === u.id) { nu = next.usage[i]; break; }
+          }
+          if (!nu) throw new Error('使用记录不存在');
+          var parentTrip = null;
+          for (var t = 0; t < (next.trips || []).length; t++) {
+            if (next.trips[t] && next.trips[t].id === trip.id) { parentTrip = next.trips[t]; break; }
+          }
+          if (!parentTrip) throw new Error('行程不存在');
+          parentTrip.updatedAt = ts;
+          nu.deleted = false;
+          nu.updatedAt = ts;
+          gearPrev.forEach(function (s) {
+            (next.tripGear || []).forEach(function (g) {
+              if (g && g.id === s.id) {
+                g.actualUse = s.actualUse;
+                g.updatedAt = ts;
+              }
+            });
+          });
+        });
+        if (!ok2) return;
+        refreshUsageViews(u.assetId);
+        toastIfSaved('已恢复这条记录');
+      }
+    });
+  }
+
   function deleteUsageRecord(id) {
     var u = (DB.usage || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!u) return;
+    if (u.tripId) {
+      var usageTrip = tripById(u.tripId);
+      if (usageTrip && usageTrip.costModel === 2) { deleteUsageRecordV2(u, usageTrip); return; }
+    }
     var now = Date.now();
     var gearSnaps = [];
     if (u.tripId) {
@@ -7382,20 +11585,58 @@
     if (state.pickerMode === 'trip') {
       var t = tripById(state.pickerTripId);
       if (!t) return;
-      var added = 0, extra = 0;
-      ids.forEach(function (id) {
-        var it = assetById(id);
-        if (!it || tripGearFor(t.id, id)) return;
-        added++;
-        if (!isOutdoorItem(it)) extra++;
-        DB.tripGear.push({
-          id: uid(), tripId: t.id, assetId: it.id, assetName: it.name,
-          source: '手动添加', planned: true, actualCarry: null, actualUse: null,
-          useIncrement: 1, notes: '', updatedAt: now, deleted: false
-        });
+      if (glStage3TripModel(t.costModel) === 2 && !STAGE3_V2_CREATE) {
+        toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作');
+        return;
+      }
+      var pendingIds = ids.filter(function (id) {
+        return !!assetById(id) && !tripGearFor(t.id, id);
       });
-      t.updatedAt = now;
-      saveAll();
+      if (!pendingIds.length) { toast('这些装备已经在清单里'); return; }
+      var added = 0, extra = 0;
+      if (glStage3TripModel(t.costModel) === 2) {
+        var ok = v2CommitChange(function (next) {
+          var trip = null;
+          for (var i = 0; i < (next.trips || []).length; i++) {
+            if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+          }
+          if (!trip) throw new Error('行程不存在');
+          var existing = Object.create(null);
+          (next.tripGear || []).forEach(function (x) {
+            if (x && x.tripId === trip.id && !x.deleted) existing[x.assetId] = true;
+          });
+          pendingIds.forEach(function (id) {
+            var it = assetById(id);
+            if (!it || existing[id]) return;
+            added++;
+            if (!isOutdoorItem(it)) extra++;
+            var gear = {
+              id: uid(), tripId: trip.id, assetId: it.id, assetName: it.name,
+              source: '手动添加', planned: true, actualCarry: null, actualUse: null,
+              useIncrement: 1, notes: '', updatedAt: now, deleted: false
+            };
+            glV2NormalizeGear(gear, trip.members, { uid: uid, now: now });
+            next.tripGear.push(gear);
+            existing[id] = true;
+          });
+          trip.updatedAt = now;
+        });
+        if (!ok) return;
+      } else {
+        pendingIds.forEach(function (id) {
+          var it = assetById(id);
+          if (!it || tripGearFor(t.id, id)) return;
+          added++;
+          if (!isOutdoorItem(it)) extra++;
+          DB.tripGear.push({
+            id: uid(), tripId: t.id, assetId: it.id, assetName: it.name,
+            source: '手动添加', planned: true, actualCarry: null, actualUse: null,
+            useIncrement: 1, notes: '', updatedAt: now, deleted: false
+          });
+        });
+        t.updatedAt = now;
+        saveAll();
+      }
       closeSheet('#picker-sheet');
       renderTripDetail();
       renderTrips();
@@ -7417,10 +11658,135 @@
   }
 
   /* ---------- 删除行程 ---------- */
+  var deleteTripV2Busy = false;
+
+  function deleteTripFlowV2(t, mode) {
+    if (!t || glStage3TripModel(t.costModel) !== 2 || t.deleted) return;
+    if (deleteTripV2Busy) return;
+    mode = mode === 'rollback' ? 'rollback' : 'keep';
+    var tripSnap = { id: t.id, deleted: !!t.deleted, updatedAt: Number(t.updatedAt) || 0 };
+    var gearSnaps = (DB.tripGear || []).filter(function (g) {
+      return g && g.tripId === t.id;
+    }).map(function (g) {
+      return { id: g.id, deleted: !!g.deleted, actualUse: g.actualUse, updatedAt: Number(g.updatedAt) || 0 };
+    });
+    var usageSnaps = (DB.usage || []).filter(function (u) {
+      return u && u.tripId === t.id;
+    }).map(function (u) {
+      return { id: u.id, tripId: u.tripId, source: u.source, notes: u.notes,
+        deleted: !!u.deleted, updatedAt: Number(u.updatedAt) || 0 };
+    });
+    var now = Date.now();
+    deleteTripV2Busy = true;
+    var ok = false;
+    try {
+      ok = v2CommitChange(function (next) {
+        var trip = null;
+        for (var i = 0; i < (next.trips || []).length; i++) {
+          if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+        }
+        if (!trip) throw new Error('行程不存在');
+        if (trip.deleted) throw new Error('行程已删除');
+        trip.deleted = true;
+        trip.updatedAt = now;
+        (next.tripGear || []).forEach(function (g) {
+          if (g && g.tripId === trip.id) {
+            g.deleted = true;
+            g.actualUse = false;
+            g.updatedAt = now;
+          }
+        });
+        (next.usage || []).forEach(function (u) {
+          if (!u || u.tripId !== trip.id || u.deleted) return;
+          if (mode === 'keep') {
+            var oldNotes = u.notes || '';
+            u.tripId = null;
+            u.source = '手动补录';
+            u.notes = '原行程：' + trip.name +
+              (oldNotes && oldNotes.indexOf('原行程：' + trip.name) !== 0 ? ' · ' + oldNotes : '');
+          } else {
+            u.deleted = true;
+          }
+          u.updatedAt = now;
+        });
+      });
+    } finally {
+      deleteTripV2Busy = false;
+    }
+    if (!ok) return;
+    closeSheet('#trip-delete-sheet');
+    closeSheet('#trip-sheet');
+    closeSheet('#trip-confirm-sheet');
+    renderTrips();
+    renderStats();
+    toastIfSaved(mode === 'keep' ? '行程已删除，使用记录已保留' : '行程已删除，使用记录已回滚', {
+      action: '撤销',
+      onAction: function () {
+        if (deleteTripV2Busy) return;
+        var ts = Date.now();
+        deleteTripV2Busy = true;
+        var ok2 = false;
+        try {
+          ok2 = v2CommitChange(function (next) {
+            var trip = null;
+            for (var i = 0; i < (next.trips || []).length; i++) {
+              if (next.trips[i] && next.trips[i].id === tripSnap.id) { trip = next.trips[i]; break; }
+            }
+            if (!trip) throw new Error('行程不存在');
+            if (!trip.deleted) throw new Error('行程未删除');
+            trip.deleted = tripSnap.deleted;
+            trip.updatedAt = ts;
+            gearSnaps.forEach(function (s) {
+              var g = null;
+              for (var j = 0; j < (next.tripGear || []).length; j++) {
+                if (next.tripGear[j] && next.tripGear[j].id === s.id) { g = next.tripGear[j]; break; }
+              }
+              if (!g) throw new Error('装备不存在');
+              g.deleted = s.deleted;
+              g.actualUse = s.actualUse;
+              g.updatedAt = ts;
+            });
+            usageSnaps.forEach(function (s) {
+              var u = null;
+              for (var j = 0; j < (next.usage || []).length; j++) {
+                if (next.usage[j] && next.usage[j].id === s.id) { u = next.usage[j]; break; }
+              }
+              if (!u) throw new Error('使用记录不存在');
+              u.tripId = s.tripId;
+              u.source = s.source;
+              u.notes = s.notes;
+              u.deleted = s.deleted;
+              u.updatedAt = ts;
+            });
+          });
+        } finally {
+          deleteTripV2Busy = false;
+        }
+        if (!ok2) return;
+        renderTrips();
+        renderStats();
+        if (state.tripId === tripSnap.id && $('#trip-sheet') && $('#trip-sheet').classList.contains('open')) {
+          renderTripDetail();
+        }
+        toastIfSaved('已恢复行程');
+      }
+    });
+  }
+
   function deleteTripFlow(id) {
     var t = tripById(id);
-    if (!t) return;
+    if (!t || glStage3TripModel(t.costModel) === 99) return;
     state.tripDeleteId = id;
+    if (glStage3TripModel(t.costModel) === 2) {
+      var v2n = usageForTrip(id).length;
+      if (!v2n) {
+        deleteTripFlowV2(t, 'keep');
+        return;
+      }
+      $('#trip-delete-name').textContent = '「' + t.name + '」已生成 ' + v2n + ' 条使用记录，删除时怎么处理？';
+      openSheet('#trip-delete-sheet');
+      return;
+    }
     var n = usageForTrip(id).length;
     if (!n) {
       softDeleteTrip(id);
@@ -7434,6 +11800,7 @@
     opts = opts || {};
     var t = tripById(id);
     if (!t) return;
+    if (glStage3TripModel(t.costModel) === 2) return; /* v2 must use deleteTripFlowV2 */
     var now = Date.now();
     var gearSnap = tripGearOf(id).map(function (g) {
       return { g: g, wasDeleted: !!g.deleted, actualUse: !!g.actualUse };
@@ -7470,6 +11837,7 @@
   function keepUsageAndDeleteTrip(id) {
     var t = tripById(id);
     if (!t) return;
+    if (glStage3TripModel(t.costModel) === 2) { deleteTripFlowV2(t, 'keep'); return; }
     var now = Date.now();
     var snaps = [];
     (DB.usage || []).forEach(function (u) {
@@ -7495,6 +11863,9 @@
   }
 
   function rollbackAndDeleteTrip(id) {
+    var t = tripById(id);
+    if (!t) return;
+    if (glStage3TripModel(t.costModel) === 2) { deleteTripFlowV2(t, 'rollback'); return; }
     var recs = (DB.usage || []).filter(function (u) {
       return u && !u.deleted && u.tripId === id;
     });
@@ -7812,6 +12183,64 @@
     }
     if (el.closest('[data-trip-add-gear]')) {
       openAssetPicker('trip', state.tripId);
+      return;
+    }
+    if (el.closest('[data-trip-expense-add]')) {
+      openTripExpenseEditor(null);
+      return;
+    }
+    var expenseEdit = el.closest('[data-trip-expense-edit]');
+    if (expenseEdit) {
+      openTripExpenseEditor(expenseEdit.getAttribute('data-trip-expense-edit'));
+      return;
+    }
+    if (el.closest('#expense-delete')) {
+      deleteTripExpense(state.tripExpenseEditingId);
+      return;
+    }
+    var expenseRepairBtn = el.closest('[data-expense-repair]');
+    if (expenseRepairBtn) {
+      openExpenseRepairEditor(expenseRepairBtn.getAttribute('data-expense-repair'));
+      return;
+    }
+    var repairBasisBtn = el.closest('[data-repair-basis]');
+    if (repairBasisBtn) {
+      applyExpenseRepairBasis(repairBasisBtn.getAttribute('data-repair-basis'));
+      return;
+    }
+    var gearCostEdit = el.closest('[data-trip-gear-cost]');
+    if (gearCostEdit) {
+      openTripGearCostEditor(gearCostEdit.getAttribute('data-trip-gear-cost'));
+      return;
+    }
+    if (el.closest('[data-gear-selectall]')) {
+      setGearCostParticipants(true);
+      return;
+    }
+    if (el.closest('[data-gear-clear]')) {
+      setGearCostParticipants(false);
+      return;
+    }
+    if (el.closest('[data-exp-selectall]')) {
+      setExpenseParticipants(true);
+      return;
+    }
+    if (el.closest('[data-exp-clear]')) {
+      setExpenseParticipants(false);
+      return;
+    }
+    if (el.closest('[data-trip-member-add]')) {
+      openTripMemberEditor(null);
+      return;
+    }
+    var memberEdit = el.closest('[data-trip-member-edit]');
+    if (memberEdit) {
+      openTripMemberEditor(memberEdit.getAttribute('data-trip-member-edit'));
+      return;
+    }
+    var memberDel = el.closest('[data-trip-member-del]');
+    if (memberDel) {
+      deleteTripMember(memberDel.getAttribute('data-trip-member-del'));
       return;
     }
     var tripGearDel = el.closest('[data-trip-gear-del]');
@@ -8192,6 +12621,15 @@
   // 表单
   $('#editor-form').addEventListener('submit', saveEditor);
   $('#trip-form').addEventListener('submit', saveTripEditor);
+  $('#member-form').addEventListener('submit', saveTripMember);
+  $('#expense-form').addEventListener('submit', saveTripExpense);
+  $('#expense-form').addEventListener('input', onExpenseFormInput);
+  $('#expense-form').addEventListener('change', onExpenseFormChange);
+  $('#expense-repair-form').addEventListener('submit', saveExpenseRepair);
+  $('#expense-repair-form').addEventListener('input', onExpenseRepairFormInput);
+  $('#expense-repair-form').addEventListener('change', onExpenseRepairFormInput);
+  $('#gear-cost-form').addEventListener('submit', saveTripGearCost);
+  $('#gear-cost-form').addEventListener('change', onGearCostFormChange);
   $('#usage-form').addEventListener('submit', saveManualUsage);
   $('#tpl-form').addEventListener('submit', saveTemplateEditor);
 
