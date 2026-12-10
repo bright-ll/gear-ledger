@@ -2362,3 +2362,18 @@ body.sort-dragging .g-text{transition:none}
 .sd-group{margin-top:7px;font-size:11.5px;color:var(--sub);line-height:1.7}
 .sd-toggle-row{padding:2px 0 2px}
 .sd-toggle-row .chip{font-size:12px;padding:5px 12px}
+
+/* 阶段4：V2 行程费用分类与每人统计 */
+.trip-cat-list{margin-top:4px;padding-top:2px;border-top:1px dashed var(--line)}
+.trip-cat-row{font-size:12px;color:var(--sub)}
+.trip-cost-note.warn{color:var(--red)}
+.trip-person-list{padding:0 16px;margin-top:6px}
+.trip-person-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:11px 0;border-bottom:1px solid var(--line2);
+}
+.trip-person-row:last-child{border-bottom:0}
+.trip-person-main{min-width:0;display:flex;flex-direction:column;gap:3px}
+.trip-person-main b{font-size:13px;color:var(--text)}
+.trip-person-main small{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.trip-person-total{flex:none;font-size:13px;color:var(--blue);font-variant-numeric:tabular-nums}

@@ -10864,18 +10864,34 @@
     var expenseHead = '共 ' + (expenseCount + invalidCount) + ' 笔' +
       (invalidCount ? ' · 未计入 ' + invalidCount + ' 笔' +
         (invalidCents ? ' / ' + cash(invalidCents / 100) : '') : '');
+    var catLabels = [['gear', '装备'], ['transport', '交通'], ['lodging', '住宿'], ['food', '餐饮'], ['other', '其他']];
+    var catRows = catLabels.map(function (row) {
+      var cents = Number(tc.byCategory && tc.byCategory[row[0]]) || 0;
+      if (!cents) return '';
+      return '<div class="trip-cost-row trip-cat-row"><span>' + row[1] + '</span><b>' + cash(cents / 100) + '</b></div>';
+    }).join('');
+    var avgText = tc.allAverageCents == null ? '数据不足' : cash(tc.allAverageCents / 100);
+    var personRows = (members || []).map(function (m) {
+      var p = tc.byPerson && tc.byPerson[m.id];
+      if (!p) return '';
+      return '<div class="trip-person-row"><div class="trip-person-main"><b>' + esc(m.name || '成员') + '</b>' +
+        '<small>个人 ' + cash((p.individual || 0) / 100) + ' · 多人 ' + cash((p.multiBearer || 0) / 100) + '</small></div>' +
+        '<b class="trip-person-total">' + cash((p.total || 0) / 100) + '</b></div>';
+    }).join('');
     var costHtml =
       '<div class="trip-cost-row total"><span>总成本</span><b>' +
         costText(tc.total, tc.pending) + '</b></div>' +
       '<div class="trip-cost-row"><span>装备成本</span><b>' +
         costText(tc.gear, tc.pending) + '</b></div>' +
       '<div class="trip-cost-row"><span>有效费用</span><b>' + expenseCount + ' 笔</b></div>' +
-      (!tc.complete ? '<p class="trip-cost-note">数据不完整' +
+      (catRows ? '<div class="trip-cat-list">' + catRows + '</div>' : '') +
+      '<div class="trip-cost-row"><span>全行程平均（仅参考）</span><b>' + avgText + '</b></div>' +
+      (!tc.complete ? '<p class="trip-cost-note warn">数据不完整' +
         (tc.missingGearCount ? '：' + tc.missingGearCount + ' 件装备缺快照' : '') +
         (invalidCount ? '；未计入费用 ' + invalidCount + ' 笔' +
           (invalidCents ? ' / ' + cash(invalidCents / 100) : '') : '') +
         '</p>' : '') +
-      '<p class="trip-cost-note">完整每人统计暂未开放。</p>';
+      (personRows ? '<div class="form-section">每人承担</div><div class="form-card trip-person-list">' + personRows + '</div>' : '');
 
     $('#trip-detail-body').innerHTML =
       '<div class="trip-hero">' +

@@ -3,13 +3,13 @@
    策略：联网时先取最新文件，断网时用缓存。
    这样上传新版本后刷新就能看到，不会被旧缓存卡住。
    ========================================================= */
-var CACHE = 'gear-ledger-v58';
+var CACHE = 'gear-ledger-v59';
 /* 这里的 URL 必须和 index.html 里的引用逐字一致（含 ?v=），否则离线时缓存命不中。
    改页面引用时，两处一起改，并把 CACHE 升一个版本。 */
 var CORE = [
   './index.html',
-  './styles.css?v=43',
-  './app.js?v=57',
+  './styles.css?v=44',
+  './app.js?v=58',
   './icons.js?v=24',
   './icons3d.js?v=24',
   './cloud.js?v=27',
