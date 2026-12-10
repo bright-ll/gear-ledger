@@ -29,10 +29,24 @@
   var DATA_MODEL_SUPPORTED = 2;
   var dataModelWarned = false;
   var stage3V2WriteWarned = false;
-  /* 阶段3 B1：真实 8765 不设置该全局，新建仍走 v1；隔离测试在 app.js 前注入 true */
-  var STAGE3_V2_CREATE = glStage3CanCreateV2(
+  /* 阶段3 M2：迁移完成标记只存本机，不进入六类业务数据，也不参与云同步。 */
+  var LS_V2_MIGRATION_DONE = 'gearLedger.v2MigrationDone';
+  var LS_V2_MIGRATION_LEDGER = 'gearLedger.v2MigrationLedger';
+  var LS_V2_MIGRATION_BACKUP = 'gearLedger.v2MigrationBackup';
+  var LS_V2_MIGRATION_ACTIVE = 'gearLedger.v2MigrationActive';
+  var V2_MIGRATION_DONE = (function () {
+    try { return localStorage.getItem(LS_V2_MIGRATION_DONE) === '1'; } catch (e) { return false; }
+  })();
+  var v2MigrationWriteActive = false;
+  var V2_MIGRATION_ACTIVE = (function () {
+    try { return localStorage.getItem(LS_V2_MIGRATION_ACTIVE) === '1'; } catch (e) { return false; }
+  })();
+  /* 阶段3 B1：真实 8765 不设置该全局，新建仍走 v1；隔离测试在 app.js 前注入 true。
+     M2：迁移完成标记也只在本机生效，另一台设备不会因为本机标记而提前启用 V2。 */
+  var STAGE3_V2_CREATE_BASE = glStage3CanCreateV2(
     typeof window !== 'undefined' ? window.__GL_STAGE3_V2_CREATE__ : undefined
   );
+  var STAGE3_V2_CREATE = STAGE3_V2_CREATE_BASE || V2_MIGRATION_DONE;
   /* OPT-06B：本地保存失败状态。savePending 用 sessionStorage，刷新后只提示一次；
      不写入业务数据，不参与同步。 */
   var LS_SAVE_PENDING = 'gearLedger.savePending';
@@ -569,7 +583,7 @@
   function saveAll() {
     if (importRecoveryMode || importRecoveryUnsafe || importSyncHeld) return false;
     /* 阶段3真实环境：本机一旦存在 v2 数据，整体禁止持久化，避免任何 v2 写入 */
-    if (!STAGE3_V2_CREATE && glStage3HasV2(DB.trips)) {
+    if (!STAGE3_V2_CREATE && !v2MigrationWriteActive && glStage3HasV2(DB.trips)) {
       if (!stage3V2WriteWarned) {
         stage3V2WriteWarned = true;
         try { toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作'); } catch (e) {}
@@ -1293,6 +1307,8 @@
     tripStatus: '全部',
     tripId: null,
     tripEditingId: null,
+    v2MigrationBasis: {},
+    v2MigrationPreview: null,
     tripExpenseEditingId: null,
     tripExpenseDraft: null,
     tripGearCostEditingId: null,
@@ -2865,6 +2881,478 @@
     module.exports.GL_STAGE3_CORE = GL_STAGE3_CORE;
   }
   /* GL_STAGE3_CORE_END */
+
+  /* =========================================================
+     M2：V1→V2 迁移（只在本机迁移会话内写；不进入云同步）
+     ========================================================= */
+  function v2MigrationReadJson(key, fallback) {
+    try {
+      var raw = localStorage.getItem(key);
+      return raw == null ? fallback : JSON.parse(raw);
+    } catch (e) { return fallback; }
+  }
+
+  function v2MigrationWriteJson(key, obj) {
+    try {
+      localStorage.setItem(key, JSON.stringify(obj));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function v2MigrationLedger() {
+    var o = v2MigrationReadJson(LS_V2_MIGRATION_LEDGER, null);
+    if (!o || typeof o !== 'object' || o.v !== 1 || !o.entries || typeof o.entries !== 'object') {
+      return { v: 1, entries: {} };
+    }
+    return o;
+  }
+
+  function v2MigrationRecord(tripId, entry) {
+    var l = v2MigrationLedger();
+    l.entries[String(tripId)] = entry;
+    v2MigrationWriteJson(LS_V2_MIGRATION_LEDGER, l);
+  }
+
+  function v2MigrationBackupInfo() {
+    var o = v2MigrationReadJson(LS_V2_MIGRATION_BACKUP, null);
+    if (!o || o.v !== 1 || !Array.isArray(o.trips) || !Array.isArray(o.tripGear) ||
+        !Array.isArray(o.usage)) return null;
+    return o;
+  }
+
+  function v2MigrationHasProgress() {
+    var l = v2MigrationLedger();
+    return Object.keys(l.entries).length > 0 || V2_MIGRATION_DONE;
+  }
+
+  function setV2MigrationActive(on) {
+    V2_MIGRATION_ACTIVE = !!on;
+    try {
+      if (on) localStorage.setItem(LS_V2_MIGRATION_ACTIVE, '1');
+      else localStorage.removeItem(LS_V2_MIGRATION_ACTIVE);
+    } catch (e) {}
+  }
+
+  function v2MigrationSaveBackup() {
+    if (v2MigrationHasProgress()) {
+      toast('已开始迁移，不能覆盖初始备份');
+      return false;
+    }
+    var snap = {
+      v: 1,
+      at: Date.now(),
+      trips: glV2Clone(DB.trips || []),
+      tripGear: glV2Clone(DB.tripGear || []),
+      usage: glV2Clone(DB.usage || []),
+      dataModelVersion: (function () {
+        try { return localStorage.getItem(LS_DATA_MODEL); } catch (e) { return null; }
+      })()
+    };
+    var raw = JSON.stringify(snap);
+    try {
+      localStorage.setItem(LS_V2_MIGRATION_BACKUP, raw);
+      if (localStorage.getItem(LS_V2_MIGRATION_BACKUP) !== raw) throw new Error('readback');
+    } catch (e) {
+      toast('迁移前备份写入失败，未开始迁移');
+      return false;
+    }
+    exportBackup();
+    toast('已导出备份，并保留本机迁移回滚快照');
+    return true;
+  }
+
+  function v2MigrationRestoreBackup() {
+    var b = v2MigrationBackupInfo();
+    if (!b) { toast('没有可恢复的迁移前备份'); return false; }
+    if (!window.confirm('恢复迁移前备份会撤销本机全部迁移结果，确认继续？')) return false;
+    var oldDB = DB;
+    var oldGate = STAGE3_V2_CREATE;
+    var oldDone = V2_MIGRATION_DONE;
+    var oldMarker = (function () {
+      try { return localStorage.getItem(LS_V2_MIGRATION_DONE); } catch (e) { return null; }
+    })();
+    DB.trips = glV2Clone(b.trips);
+    DB.tripGear = glV2Clone(b.tripGear);
+    DB.usage = glV2Clone(b.usage);
+    V2_MIGRATION_DONE = false;
+    STAGE3_V2_CREATE = STAGE3_V2_CREATE_BASE || glStage3HasV2(DB.trips);
+    try {
+      if (b.dataModelVersion == null) localStorage.removeItem(LS_DATA_MODEL);
+      else localStorage.setItem(LS_DATA_MODEL, String(b.dataModelVersion));
+      localStorage.removeItem(LS_V2_MIGRATION_DONE);
+    } catch (e) {}
+    var ok = saveAll();
+    if (!ok) {
+      DB = oldDB;
+      STAGE3_V2_CREATE = oldGate;
+      V2_MIGRATION_DONE = oldDone;
+      try {
+        if (oldMarker == null) localStorage.removeItem(LS_V2_MIGRATION_DONE);
+        else localStorage.setItem(LS_V2_MIGRATION_DONE, oldMarker);
+      } catch (e) {}
+      toast('恢复失败，已保持当前数据');
+      return false;
+    }
+    try { localStorage.removeItem(LS_V2_MIGRATION_LEDGER); } catch (e) {}
+    var restoreInv = invalidateSyncBaseline('migration');
+    if (restoreInv === 'failed') {
+      toast('已恢复数据，但同步基线失效失败；同步保持暂停');
+    } else {
+      setV2MigrationActive(false);
+    }
+    state.v2MigrationPreview = null;
+    state.v2MigrationBasis = {};
+    renderTrips();
+    renderStats();
+    renderMine();
+    if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
+    renderV2MigrationSheet();
+    toast('已恢复迁移前备份');
+    return true;
+  }
+
+  function v2MigrationMembers(trip, basis) {
+    var comp = Math.max(0, Math.floor(Number(trip.companions) || 0));
+    var total = basis === 'excludingSelf' ? Math.max(1, comp + 1) : Math.max(1, comp);
+    var out = [{ id: 'm_' + trip.id + '_self', name: '我', self: true }];
+    for (var i = 1; i < total; i++) {
+      out.push({ id: 'm_' + trip.id + '_' + i, name: '同行者' + i });
+    }
+    return out;
+  }
+
+  function v2MigrationLegacyExpenses(trip, members, now, addIssue) {
+    var out = [];
+    var ids = members.map(function (m) { return m.id; });
+    function add(field, title, cat) {
+      var raw = trip[field];
+      if (raw == null || raw === '' || Number(raw) === 0) return;
+      var cents = glYuanToCents(raw);
+      if (cents == null) {
+        addIssue('block', title + '金额无法转换为有效金额');
+        return;
+      }
+      out.push({
+        id: 'e_legacy_' + trip.id + '_' + field,
+        title: title,
+        cat: cat,
+        sub: '',
+        amountCents: cents,
+        payerId: '',
+        mode: 'sharedMembers',
+        participantIds: ids.slice(),
+        source: 'legacy',
+        estimated: true,
+        estimateNote: '由旧版汇总按人数估算',
+        notes: '由旧版汇总转换，非历史实际付款记录',
+        createdAt: now,
+        updatedAt: now,
+        deleted: false
+      });
+    }
+    add('transportCost', '交通（旧数据估算）', '交通');
+    add('lodgingCost', '住宿（旧数据估算）', '住宿');
+    add('otherCost', '其他（旧数据估算）', '其他');
+    return out;
+  }
+
+  function v2MigrationBuildPlan(trip, basis, now) {
+    now = now || Date.now();
+    var issues = [];
+    function addIssue(level, text) { issues.push({ level: level, text: text }); }
+    if (!trip || !v2MigrationIsEligible(trip)) {
+      return { ok: false, tripId: trip && trip.id, issues: [{ level: 'block', text: '不是可迁移的真实 V1 行程' }] };
+    }
+    if (basis !== 'includingSelf' && basis !== 'excludingSelf') {
+      addIssue('block', '请先选择同行人数是否包含自己');
+    }
+    if (Array.isArray(trip.members) && trip.members.length) addIssue('block', 'V1 记录已含成员字段，结构不明确');
+    if (Array.isArray(trip.expenses) && trip.expenses.length) addIssue('block', 'V1 记录已含费用数组，结构不明确');
+    var members = v2MigrationMembers(trip, basis === 'excludingSelf' ? 'excludingSelf' : 'includingSelf');
+    var expenses = v2MigrationLegacyExpenses(trip, members, now, addIssue);
+    var gearList = tripGearOf(trip.id);
+    var seenAssets = Object.create(null);
+    gearList.forEach(function (g) {
+      if (g.deleted) return;
+      if (seenAssets[g.assetId]) addIssue('block', '同一资产有多条行程装备：' + (g.assetName || g.assetId));
+      seenAssets[g.assetId] = true;
+      if (!assetById(g.assetId)) addIssue('warn', '装备资产不存在：' + (g.assetName || g.assetId));
+    });
+    var activeUsage = usageForTrip(trip.id);
+    var usagePairs = Object.create(null);
+    activeUsage.forEach(function (u) {
+      var k = String(u.assetId || '');
+      if (usagePairs[k]) addIssue('block', '同一资产有多条有效使用记录：' + k);
+      usagePairs[k] = true;
+    });
+    var selfId = members[0].id;
+    var gears = gearList.map(function (g) {
+      var out = glV2Clone(g);
+      out.costMode = 'personal';
+      out.ownerId = selfId;
+      out.shareIds = [];
+      var inc = Math.max(1, Math.floor(Number(g.useIncrement) || 1));
+      if (trip.status === '已完成' && g.actualUse === true) {
+        var unit = v2ResolveUnitCents(g.assetId, DB.usage);
+        out.costSnapshotUseCount = inc;
+        out.costSnapshotAt = now;
+        out.costSnapshotSource = 'upgrade';
+        out.costSnapshotEstimated = true;
+        if (unit == null) {
+          out.costSnapshotCents = null;
+          out.costSnapshotUnitCents = null;
+          addIssue('warn', '装备缺少可用单次成本：' + (g.assetName || g.assetId));
+        } else {
+          var snap = glV2SnapshotFromUnit(unit, inc);
+          if (snap == null) {
+            addIssue('block', '装备快照金额超出可记录范围：' + (g.assetName || g.assetId));
+          } else {
+            out.costSnapshotCents = snap;
+            out.costSnapshotUnitCents = unit;
+          }
+        }
+      } else {
+        out.costSnapshotCents = null;
+        out.costSnapshotUnitCents = null;
+        out.costSnapshotUseCount = null;
+        out.costSnapshotAt = null;
+        out.costSnapshotSource = null;
+        out.costSnapshotEstimated = false;
+      }
+      return out;
+    });
+    var nextTrip = glV2Clone(trip);
+    nextTrip.costModel = 2;
+    nextTrip.members = members;
+    nextTrip.expenses = expenses;
+    nextTrip.memberBasis = basis;
+    nextTrip.companions = members.length;
+    nextTrip.updatedAt = now;
+    var oldCost = tripCost(trip);
+    var newCost = glV2Compute(nextTrip, gears, {});
+    return {
+      ok: issues.filter(function (x) { return x.level === 'block'; }).length === 0,
+      tripId: trip.id,
+      basis: basis,
+      issues: issues,
+      trip: nextTrip,
+      gears: gears,
+      members: members,
+      expenses: expenses,
+      oldTotal: oldCost && oldCost.total != null ? oldCost.total : null,
+      newTotal: newCost && newCost.total != null ? newCost.total : null
+    };
+  }
+
+  function v2MigrationIsEligible(t) {
+    return !!(t && !t.deleted && !t.demo && glStage3TripModel(t.costModel) === 1);
+  }
+
+  function v2MigrationCandidates() {
+    return (DB.trips || []).filter(v2MigrationIsEligible);
+  }
+
+  function v2MigrationLegacyLocked(t) {
+    return !!(V2_MIGRATION_DONE && t && glStage3TripModel(t.costModel) === 1);
+  }
+
+  function v2MigrationBlockLegacy(t) {
+    if (!v2MigrationLegacyLocked(t)) return false;
+    toast('历史 V1 行程已只读；请先迁移后再编辑');
+    return true;
+  }
+
+  function v2MigrationApply(tripId, basis) {
+    var t = (DB.trips || []).filter(function (x) { return x && x.id === tripId && !x.deleted; })[0];
+    if (!t) { toast('行程不存在'); return false; }
+    if (glStage3TripModel(t.costModel) === 2) { toast('这条行程已经是 V2'); return false; }
+    if (!v2MigrationBackupInfo()) { toast('请先导出迁移前备份'); return false; }
+    var plan = v2MigrationBuildPlan(t, basis, Date.now());
+    if (!plan.ok) {
+      toast(plan.issues.filter(function (x) { return x.level === 'block'; })[0].text);
+      return false;
+    }
+    if (!window.confirm('确认把「' + t.name + '」升级为 V2？\n旧汇总会转为带“旧数据估算”标记的费用；历史原始字段会保留。')) return false;
+    var ok = false;
+    v2MigrationWriteActive = true;
+    try {
+      ok = v2CommitChange(function (next) {
+        var idx = -1;
+        for (var i = 0; i < (next.trips || []).length; i++) {
+          if (next.trips[i] && next.trips[i].id === tripId) { idx = i; break; }
+        }
+        if (idx < 0) throw new Error('行程不存在');
+        next.trips[idx] = glV2Clone(plan.trip);
+        var byId = Object.create(null);
+        plan.gears.forEach(function (g) { byId[g.id] = glV2Clone(g); });
+        (next.tripGear || []).forEach(function (g) {
+          if (g && byId[g.id]) {
+            var copy = byId[g.id];
+            Object.keys(copy).forEach(function (k) { g[k] = copy[k]; });
+            delete byId[g.id];
+          }
+        });
+        Object.keys(byId).forEach(function (id) { next.tripGear.push(byId[id]); });
+      });
+    } finally {
+      v2MigrationWriteActive = false;
+    }
+    if (!ok) {
+      v2MigrationRecord(tripId, { at: Date.now(), basis: basis, status: 'failed', message: '原子提交失败' });
+      renderV2MigrationSheet();
+      return false;
+    }
+    setV2MigrationActive(true);
+    v2MigrationRecord(tripId, {
+      at: Date.now(), basis: basis, status: 'done',
+      oldTotal: plan.oldTotal, newTotal: plan.newTotal
+    });
+    state.v2MigrationPreview = null;
+    renderTrips();
+    renderStats();
+    renderMine();
+    if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
+    renderV2MigrationSheet();
+    toast('已迁移：' + t.name);
+    return true;
+  }
+
+  function v2MigrationCanEnable() {
+    return v2MigrationCandidates().length === 0 && !!v2MigrationBackupInfo();
+  }
+
+  function v2MigrationEnable() {
+    if (!v2MigrationCanEnable()) {
+      toast('仍有 V1 行程未迁移，或缺少迁移前备份');
+      return false;
+    }
+    if (!window.confirm('确认所有合法 V1 已迁移并核对完成？启用后新行程默认 V2，V1 只读。')) return false;
+    if (invalidateSyncBaseline('migration') === 'failed') {
+      toast('同步基线失效失败，未启用 V2');
+      return false;
+    }
+    var oldGate = STAGE3_V2_CREATE;
+    var oldDone = V2_MIGRATION_DONE;
+    try {
+      localStorage.setItem(LS_V2_MIGRATION_DONE, '1');
+      localStorage.setItem(LS_DATA_MODEL, '2');
+    } catch (e) {
+      toast('启用标记写入失败');
+      return false;
+    }
+    V2_MIGRATION_DONE = true;
+    setV2MigrationActive(false);
+    STAGE3_V2_CREATE = true;
+    if (!saveAll()) {
+      V2_MIGRATION_DONE = oldDone;
+      STAGE3_V2_CREATE = oldGate;
+      try { localStorage.removeItem(LS_V2_MIGRATION_DONE); } catch (e) {}
+      toast('启用保存失败，已保持原状态');
+      return false;
+    }
+    closeSheet('#v2-migration-sheet');
+    renderTrips();
+    renderStats();
+    renderMine();
+    toast('V2 已启用；新行程默认使用 V2');
+    return true;
+  }
+
+  function v2MigrationMoney(v) {
+    return v == null ? '数据不足' : cash(v);
+  }
+
+  function v2MigrationPreviewHtml(plan) {
+    if (!plan) return '<div class="form-tip">选择人数口径后点“预览”，查看迁移差异。</div>';
+    var issues = (plan.issues || []).map(function (x) {
+      return '<div class="trip-expense-reason' + (x.level === 'warn' ? ' warn' : '') + '">' +
+        esc(x.text) + '</div>';
+    }).join('');
+    var exp = (plan.expenses || []).map(function (e) {
+      return '<div class="trip-expense-row"><div class="trip-expense-main"><b>' + esc(e.title) +
+        '</b><small class="trip-expense-meta">' + esc(e.mode) + ' · 旧数据估算</small></div>' +
+        '<div class="trip-expense-amount">' + cash(e.amountCents / 100) + '</div></div>';
+    }).join('') || '<div class="form-tip">没有非零旧汇总费用。</div>';
+    var gs = (plan.gears || []).map(function (g) {
+      return '<div class="trip-expense-row"><div class="trip-expense-main"><b>' + esc(g.assetName || g.assetId) +
+        '</b><small class="trip-expense-meta">' + (g.costSnapshotCents == null ? '无估算快照' : '估算快照 ' + cash(g.costSnapshotCents / 100)) +
+        '</small></div></div>';
+    }).join('') || '<div class="form-tip">没有装备。</div>';
+    var diff = (plan.oldTotal != null && plan.newTotal != null) ? Math.round((plan.newTotal - plan.oldTotal) * 100) / 100 : null;
+    return '<div class="expense-preview-head"><span>' + esc(plan.trip.name) + '</span><b>' +
+      (plan.ok ? '可迁移' : '有阻塞') + '</b></div>' +
+      '<div class="expense-preview-list">旧总额：' + v2MigrationMoney(plan.oldTotal) +
+        ' · 新总额：' + v2MigrationMoney(plan.newTotal) +
+        ' · 差额：' + (diff == null ? '数据不足' : (diff > 0 ? '+' : '') + diff) + '</div>' +
+      '<div class="form-tip">人数口径：' + (plan.basis === 'excludingSelf' ? '不含自己' : '含自己') +
+        ' · 成员：' + plan.members.map(function (m) { return esc(m.name); }).join('、') + '</div>' +
+      issues + '<div class="form-section">旧费用转估算</div>' + exp +
+      '<div class="form-section">装备快照</div>' + gs;
+  }
+
+  function renderV2MigrationSheet() {
+    var list = $('#v2-migration-list');
+    if (!list) return;
+    var candidates = v2MigrationCandidates();
+    var backup = v2MigrationBackupInfo();
+    var ledger = v2MigrationLedger();
+    var skipped = (DB.trips || []).filter(function (t) {
+      return t && !t.deleted && (t.demo || glStage3TripModel(t.costModel) === 2 || glStage3TripModel(t.costModel) === 99);
+    });
+    var html = '';
+    if (!candidates.length) {
+      html = '<div class="form-card"><b>没有待迁移的真实 V1 行程。</b><p class="form-tip">demo、已删除、未知模型和已迁移 V2 不计入。</p></div>';
+    } else {
+      candidates.forEach(function (t) {
+        var id = esc(t.id);
+        var basis = state.v2MigrationBasis[t.id] || '';
+        var le = ledger.entries[t.id];
+        html += '<div class="form-card">' +
+          '<div class="row"><span><b>' + esc(t.name) + '</b><small class="form-tip">' +
+            esc(t.startDate || '') + ' → ' + esc(t.endDate || '') + ' · ' + esc(t.status || '') +
+            ' · 同行 ' + Math.max(0, Math.floor(Number(t.companions) || 0)) + ' 人</small></span></div>' +
+          '<label class="row"><span>人数口径</span><select data-v2-basis="' + id + '">' +
+            '<option value=""' + (basis ? '' : ' selected') + '>请选择</option>' +
+            '<option value="includingSelf"' + (basis === 'includingSelf' ? ' selected' : '') + '>包含我自己</option>' +
+            '<option value="excludingSelf"' + (basis === 'excludingSelf' ? ' selected' : '') + '>不包含我自己</option>' +
+          '</select></label>' +
+          '<div class="expense-shared-tools">' +
+            '<button type="button" class="text-btn" data-v2-preview="' + id + '">预览</button>' +
+            '<button type="button" class="text-btn" data-v2-run="' + id + '">迁移这一条</button>' +
+          '</div>' +
+          (le ? '<p class="form-tip">台账：' + esc(le.status) + ' · ' + new Date(le.at).toLocaleString() + '</p>' : '') +
+        '</div>';
+      });
+    }
+    if (skipped.length) {
+      html += '<p class="form-tip">跳过：' + skipped.length + ' 条（demo / 已迁移 V2 / 未知模型）。</p>';
+    }
+    list.innerHTML = html;
+    var backupBox = $('#v2-migration-backup');
+    if (backupBox) {
+      backupBox.innerHTML = backup
+        ? '<div class="form-card"><b>迁移前备份已建立</b><p class="form-tip">时间：' +
+          esc(new Date(backup.at).toLocaleString()) + ' · 本机回滚快照已保存。建议同时保留导出的 JSON 文件。</p></div>'
+        : '<div class="form-card"><b>尚未建立迁移前备份</b><p class="form-tip">必须先导出完整备份；未建立时不能迁移。</p></div>';
+    }
+    var restoreBtn = $('#v2-migration-restore-btn');
+    if (restoreBtn) restoreBtn.classList.toggle('hidden', !backup);
+    var enableBtn = $('#v2-migration-enable');
+    if (enableBtn) {
+      enableBtn.disabled = !v2MigrationCanEnable();
+      enableBtn.textContent = candidates.length ? '完成并启用 V2（还有 ' + candidates.length + ' 条）' : '完成并启用 V2';
+    }
+    var tip = $('#v2-migration-tip');
+    if (tip) tip.textContent = 'D1=A：demo 保留 V1；迁移只处理真实 V1。每条先选人数口径并预览，再迁移。';
+    $('#v2-migration-preview').innerHTML = v2MigrationPreviewHtml(state.v2MigrationPreview);
+  }
+
+  function openV2MigrationSheet() {
+    state.v2MigrationPreview = null;
+    renderV2MigrationSheet();
+    openSheet('#v2-migration-sheet');
+  }
+
 
   function statusOf(it, c) {
     if (it.status === '已退役') return '已退役';
@@ -5392,6 +5880,10 @@
         mineRow('📄', '导出 CSV', 'Excel / WPS 可以直接打开', 'data-mine="csv"') +
         mineRow('🗂', '导出备份', '完整数据，换设备能恢复', 'data-mine="backup"') +
       '</div>' +
+      '<div class="mine-title">V2 迁移</div>' +
+      '<div class="mine-card">' +
+        mineRow('🚚', '升级历史行程', '把真实 V1 行程逐条迁移为 V2', 'data-mine="v2migrate"') +
+      '</div>' +
       '<div class="mine-title">通用设置</div>' +
       '<div class="mine-card">' +
         '<div class="mine-row"><span class="mine-ico">💱</span>' +
@@ -6299,6 +6791,10 @@
   }
 
   function doSync(manual) {
+    if (V2_MIGRATION_ACTIVE) {
+      if (manual) toast('迁移进行中，同步已暂停');
+      return;
+    }
     if (isImportSyncHeld()) {
       if (manual) toast('导入事务/恢复中，同步已暂停');
       return;
@@ -6895,7 +7391,7 @@
         var obj = raw == null ? null : JSON.parse(raw);
         if (obj && Array.isArray(obj.items) && Array.isArray(obj.gear) && Array.isArray(obj.trips) &&
             Array.isArray(obj.tripGear) && Array.isArray(obj.usage) && Array.isArray(obj.templates)) {
-          if (!STAGE3_V2_CREATE && glStage3HasV2(obj.trips)) {
+          if (!STAGE3_V2_CREATE && glStage3BackupHasV2(obj)) {
             toast('恢复数据包含 v2，阶段3真实环境禁止写入；请在隔离测试环境处理');
             return;
           }
@@ -7912,7 +8408,7 @@
 
   /* 副本修改 → 一次 saveAll → 失败恢复；v2 的完成/取消/删除 usage/移除装备共用 */
   function v2CommitChange(mutator) {
-    if (!STAGE3_V2_CREATE) {
+    if (!STAGE3_V2_CREATE && !v2MigrationWriteActive) {
       toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作');
       return false;
     }
@@ -8049,6 +8545,7 @@
 
   function openTripEditor(t) {
     var model = t ? glStage3TripModel(t.costModel) : (STAGE3_V2_CREATE ? 2 : 1);
+    if (v2MigrationBlockLegacy(t)) return;
     if (model === 99) {
       toast('此行程来自更新版本，请升级客户端后再编辑');
       return;
@@ -8264,6 +8761,7 @@
       toast('此行程来自更新版本，请升级客户端后再保存');
       return;
     }
+    if (v2MigrationBlockLegacy(stage3Existing)) return;
     if (stage3Model === 2) {
       saveTripEditorV2(e, stage3Existing);
       return;
@@ -10612,6 +11110,7 @@
   function startTrip(id) {
     var t = tripById(id);
     if (!t || glStage3TripModel(t.costModel) === 99) return;
+    if (v2MigrationBlockLegacy(t)) return;
     var now = Date.now();
     if (glStage3TripModel(t.costModel) === 2) {
       var ok = v2CommitChange(function (next) {
@@ -10638,6 +11137,7 @@
   function reopenTrip(id) {
     var t = tripById(id);
     if (!t || glStage3TripModel(t.costModel) === 99) return;
+    if (v2MigrationBlockLegacy(t)) return;
     var now = Date.now();
     if (glStage3TripModel(t.costModel) === 2) {
       var ok = v2CommitChange(function (next) {
@@ -10716,6 +11216,7 @@
   function cancelTrip(id) {
     var t = tripById(id);
     if (!t || glStage3TripModel(t.costModel) === 99) return;
+    if (v2MigrationBlockLegacy(t)) return;
     if (t.costModel === 2) { cancelTripV2(t); return; }
     if (usageForTrip(id).length) {
       if (window.confirm('这个行程已经生成过使用记录，要一起回滚吗？')) rollbackTripUsage(id);
@@ -10805,6 +11306,7 @@
     var g = (DB.tripGear || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!g) return;
     var trip = tripById(g.tripId);
+    if (v2MigrationBlockLegacy(trip)) return;
     if (trip && trip.costModel === 2) { removeTripGearV2(g); return; }
     var rec = (DB.usage || []).find(function (u) {
       return !u.deleted && u.tripId === g.tripId && u.assetId === g.assetId;
@@ -10995,6 +11497,7 @@
   function confirmTrip() {
     var t = tripById(state.confirmTripId);
     if (!t) return;
+    if (v2MigrationBlockLegacy(t)) return;
     if (t.costModel === 2) { confirmTripV2(t); return; }
     var gears = tripGearOf(t.id);
     var now = Date.now();
@@ -11192,6 +11695,7 @@
   function deleteUsageRecord(id) {
     var u = (DB.usage || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!u) return;
+    if (u.tripId && v2MigrationBlockLegacy(tripById(u.tripId))) return;
     if (u.tripId) {
       var usageTrip = tripById(u.tripId);
       if (usageTrip && usageTrip.costModel === 2) { deleteUsageRecordV2(u, usageTrip); return; }
@@ -11585,6 +12089,7 @@
     if (state.pickerMode === 'trip') {
       var t = tripById(state.pickerTripId);
       if (!t) return;
+      if (v2MigrationBlockLegacy(t)) return;
       if (glStage3TripModel(t.costModel) === 2 && !STAGE3_V2_CREATE) {
         toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作');
         return;
@@ -11776,6 +12281,7 @@
   function deleteTripFlow(id) {
     var t = tripById(id);
     if (!t || glStage3TripModel(t.costModel) === 99) return;
+    if (v2MigrationBlockLegacy(t)) return;
     state.tripDeleteId = id;
     if (glStage3TripModel(t.costModel) === 2) {
       var v2n = usageForTrip(id).length;
@@ -12351,6 +12857,34 @@
     // OPT-05：清理确认弹层
     if (el.closest('#btn-clean-run')) { confirmCleanSheet(); return; }
 
+    if (el.closest('#v2-migration-backup-btn')) { v2MigrationSaveBackup(); renderV2MigrationSheet(); return; }
+    if (el.closest('#v2-migration-restore-btn')) { v2MigrationRestoreBackup(); return; }
+    if (el.closest('#v2-migration-enable')) { v2MigrationEnable(); return; }
+    var v2PreviewBtn = el.closest('[data-v2-preview]');
+    if (v2PreviewBtn) {
+      var pvTrip = tripById(v2PreviewBtn.getAttribute('data-v2-preview'));
+      var pvBasis = state.v2MigrationBasis[pvTrip && pvTrip.id] || '';
+      if (!pvTrip) { toast('行程不存在'); return; }
+      if (!pvBasis) { toast('请先选择人数口径'); return; }
+      var pvPlan = v2MigrationBuildPlan(pvTrip, pvBasis, Date.now());
+      state.v2MigrationPreview = pvPlan;
+      renderV2MigrationSheet();
+      return;
+    }
+    var v2RunBtn = el.closest('[data-v2-run]');
+    if (v2RunBtn) {
+      var runTrip = tripById(v2RunBtn.getAttribute('data-v2-run'));
+      if (!runTrip) { toast('行程不存在'); return; }
+      var runBasis = state.v2MigrationBasis[runTrip.id] || '';
+      if (!runBasis) { toast('请先选择人数口径'); return; }
+      if (!state.v2MigrationPreview || state.v2MigrationPreview.tripId !== runTrip.id ||
+          state.v2MigrationPreview.basis !== runBasis) {
+        state.v2MigrationPreview = v2MigrationBuildPlan(runTrip, runBasis, Date.now());
+      }
+      v2MigrationApply(runTrip.id, runBasis);
+      return;
+    }
+
     var mineAct = el.closest('[data-mine]');
     if (mineAct) {
       var mact = mineAct.getAttribute('data-mine');
@@ -12360,6 +12894,7 @@
       if (mact === 'importCsv') pickFile('.csv,text/csv', importCSV);
       if (mact === 'dedupe') openCleanSheet();
       if (mact === 'poster') openPoster();
+      if (mact === 'v2migrate') openV2MigrationSheet();
       return;
     }
 
@@ -12754,6 +13289,13 @@
       var rid = el.getAttribute('data-tpl-req');
       var item = state.tplItems.find(function (x) { return x.id === rid; });
       if (item) item.required = !!el.checked;
+      return;
+    }
+    if (el.hasAttribute && el.hasAttribute('data-v2-basis')) {
+      var vbTrip = el.getAttribute('data-v2-basis');
+      state.v2MigrationBasis[vbTrip] = el.value;
+      state.v2MigrationPreview = null;
+      renderV2MigrationSheet();
       return;
     }
     if (el.id === 'mine-cur') { setCur(el.value); return; }

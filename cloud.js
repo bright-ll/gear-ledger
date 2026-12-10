@@ -1299,6 +1299,17 @@
     return String(rec.name || rec.id || '');
   }
 
+  function isV2TripRecord(t) {
+    return !!(t && typeof t === 'object' && t.costModel === 2);
+  }
+
+  function isV2TripGearRecord(g) {
+    return !!(g && typeof g === 'object' && (
+      g.costMode != null || g.costSnapshotCents != null || g.costSnapshotUnitCents != null ||
+      g.costSnapshotUseCount != null || g.costSnapshotSource != null || Array.isArray(g.shareIds)
+    ));
+  }
+
   function mergeCollectionWithBase(collection, localList, remoteList, baseMap, info) {
     var lmap = {}, rmap = {}, order = [];
     (localList || []).forEach(function (d) {
@@ -1316,6 +1327,17 @@
       var l = lmap[id], r = rmap[id];
       if (!l) { merged.push(r); write.push(r); return; }
       if (!r) { merged.push(l); write.push(l); return; }
+
+      /* M2 兼容保护：旧客户端可能把 V2 记录当作 V1 覆盖。
+         只要一侧是 V2、另一侧不是，保留 V2 并写回远端，避免 members/expenses/快照被旧结构冲掉。 */
+      if (collection === 'trips' && isV2TripRecord(l) !== isV2TripRecord(r)) {
+        var preferred = isV2TripRecord(l) ? l : r;
+        merged.push(preferred); write.push(preferred); return;
+      }
+      if (collection === 'tripGear' && isV2TripGearRecord(l) !== isV2TripGearRecord(r)) {
+        var preferredGear = isV2TripGearRecord(l) ? l : r;
+        merged.push(preferredGear); write.push(preferredGear); return;
+      }
 
       var lh = hashRecord(l);
       var rh = hashRecord(r);
@@ -1367,13 +1389,23 @@
     return { merged: merged, write: write };
   }
 
-  function merge(localList, remoteList) {
+  function merge(localList, remoteList, collection) {
     var map = {};
     (localList || []).forEach(function (d) { if (d && d.id) map[d.id] = d; });
     (remoteList || []).forEach(function (r) {
       if (!r || !r.id) return;
       var l = map[r.id];
-      if (!l || (r.updatedAt || 0) > (l.updatedAt || 0)) map[r.id] = r;
+      if (!l) { map[r.id] = r; return; }
+      /* CloudBase 与 Gist 使用同一 V2 优先规则，防止旧结构覆盖。 */
+      if (collection === 'trips' && isV2TripRecord(l) !== isV2TripRecord(r)) {
+        map[r.id] = isV2TripRecord(l) ? l : r;
+        return;
+      }
+      if (collection === 'tripGear' && isV2TripGearRecord(l) !== isV2TripGearRecord(r)) {
+        map[r.id] = isV2TripGearRecord(l) ? l : r;
+        return;
+      }
+      if ((r.updatedAt || 0) > (l.updatedAt || 0)) map[r.id] = r;
     });
     var out = [];
     for (var k in map) if (Object.prototype.hasOwnProperty.call(map, k)) out.push(map[k]);
@@ -1955,9 +1987,11 @@
         if (!local || !local.id) continue;
         var payload = cloudbase.clean(local);
         var r = remoteById[local.id];
+        var forceV2 = (name === 'trips' && isV2TripRecord(local) && !isV2TripRecord(r)) ||
+          (name === 'tripGear' && isV2TripGearRecord(local) && !isV2TripGearRecord(r));
         if (!r) {
           await db.collection(name).add(payload);
-        } else if ((local.updatedAt || 0) > (r.updatedAt || 0)) {
+        } else if (forceV2 || (local.updatedAt || 0) > (r.updatedAt || 0)) {
           await db.collection(name).doc(r._id).update(payload);
         }
       }
@@ -2007,12 +2041,12 @@
         }
       }
       var merged = {
-        items: merge(real(DB.items), real((remote.items || []).map(cloudbase.clean))),
-        gear: merge(real(DB.gear), real((remote.gear || []).map(cloudbase.clean))),
-        trips: merge(real(DB.trips), real((remote.trips || []).map(cloudbase.clean))),
-        tripGear: merge(real(DB.tripGear), real((remote.tripGear || []).map(cloudbase.clean))),
-        usage: merge(realUsage(DB.usage, DB.items), realUsage((remote.usage || []).map(cloudbase.clean), (remote.items || []).map(cloudbase.clean))),
-        templates: merge(real(DB.templates), real((remote.templates || []).map(cloudbase.clean)))
+        items: merge(real(DB.items), real((remote.items || []).map(cloudbase.clean)), 'items'),
+        gear: merge(real(DB.gear), real((remote.gear || []).map(cloudbase.clean)), 'gear'),
+        trips: merge(real(DB.trips), real((remote.trips || []).map(cloudbase.clean)), 'trips'),
+        tripGear: merge(real(DB.tripGear), real((remote.tripGear || []).map(cloudbase.clean)), 'tripGear'),
+        usage: merge(realUsage(DB.usage, DB.items), realUsage((remote.usage || []).map(cloudbase.clean), (remote.items || []).map(cloudbase.clean)), 'usage'),
+        templates: merge(real(DB.templates), real((remote.templates || []).map(cloudbase.clean)), 'templates')
       };
       for (var j = 0; j < COLLECTIONS.length; j++) {
         try {
