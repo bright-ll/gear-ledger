@@ -893,7 +893,19 @@
   }
 
   function invalidateBaseline(reason) {
-    if (reason === 'migration') return true; // 迁移零基线删除
+    /* 迁移改变了业务数据，旧基线必须真正清除；
+       不能只返回成功而不删除，否则后续同步会继续使用旧基线。
+       存在未完成恢复/未收敛 dirty 时停止，避免破坏同步现场。 */
+    if (reason === 'migration') {
+      var rec = readRecoveryMarker();
+      if (rec.status !== 'none') { lastBaselineReason = 'recovery_' + rec.status; return false; }
+      var dirty = readDirtyState();
+      if (dirty.status === 'present' || dirty.status === 'invalid') {
+        lastBaselineReason = 'dirty';
+        return false;
+      }
+      return clearBaseline(reason);
+    }
     var m = readRecoveryMarker();
     if (m.status === 'none') {
       var actual = readAllProtectionIdentities();
