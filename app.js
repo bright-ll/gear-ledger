@@ -34,6 +34,8 @@
   var LS_V2_MIGRATION_LEDGER = 'gearLedger.v2MigrationLedger';
   var LS_V2_MIGRATION_BACKUP = 'gearLedger.v2MigrationBackup';
   var LS_V2_MIGRATION_ACTIVE = 'gearLedger.v2MigrationActive';
+  var LS_V2_MIGRATION_ACK = 'gearLedger.v2MigrationBackupAck';
+  var migrationFrozenWarned = false;
   var V2_MIGRATION_DONE = (function () {
     try { return localStorage.getItem(LS_V2_MIGRATION_DONE) === '1'; } catch (e) { return false; }
   })();
@@ -555,7 +557,7 @@
         }
       }
     }
-    if (baselineOk && !preserve) {
+    if (baselineOk && !preserve && !v2MigrationWriteActive && !v2MigrationFreezeNeeded()) {
       try { if (window.Cloud && Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(false); } catch (x) {}
       if (window.Cloud && Cloud.enabled() && Cloud.isReady()) {
         Cloud.scheduleSync(DB);
@@ -580,8 +582,35 @@
     } catch (e) {}
   }
 
+  function restoreDBFromPersisted() {
+    try {
+      var raw = localStorage.getItem(LS);
+      if (raw == null) return false;
+      var o = JSON.parse(raw);
+      if (!o || typeof o !== 'object') return false;
+      DB.items = Array.isArray(o.items) ? o.items : [];
+      DB.gear = Array.isArray(o.gear) ? o.gear : [];
+      DB.trips = Array.isArray(o.trips) ? o.trips : [];
+      DB.tripGear = Array.isArray(o.tripGear) ? o.tripGear : [];
+      DB.usage = Array.isArray(o.usage) ? o.usage : [];
+      DB.templates = Array.isArray(o.templates) ? o.templates : [];
+      usageCountCache = null;
+      usageRealCountCache = null;
+      return true;
+    } catch (e) { return false; }
+  }
+
   function saveAll() {
     if (importRecoveryMode || importRecoveryUnsafe || importSyncHeld) return false;
+    /* 阶段5：迁移冻结期间，统一业务写入层拒绝持久化，并回滚未保存的内存修改 */
+    if (v2MigrationBusinessFrozen()) {
+      restoreDBFromPersisted();
+      if (!migrationFrozenWarned) {
+        migrationFrozenWarned = true;
+        try { toast('迁移进行中，保存已暂停；未保存的修改已撤销'); } catch (e) {}
+      }
+      return false;
+    }
     /* 阶段3真实环境：本机一旦存在 v2 数据，整体禁止持久化，避免任何 v2 写入 */
     if (!STAGE3_V2_CREATE && !v2MigrationWriteActive && glStage3HasV2(DB.trips)) {
       if (!stage3V2WriteWarned) {
@@ -1309,6 +1338,9 @@
     tripEditingId: null,
     v2MigrationBasis: {},
     v2MigrationPreview: null,
+    v2MigrationBatchRunning: false,
+    v2MigrationBatchDone: 0,
+    v2MigrationBatchTotal: 0,
     tripExpenseEditingId: null,
     tripExpenseDraft: null,
     tripGearCostEditingId: null,
@@ -2899,6 +2931,46 @@
     } catch (e) { return false; }
   }
 
+  function v2MigrationSha256(text) {
+    return new Promise(function (resolve) {
+      try {
+        if (!window.crypto || !window.crypto.subtle || typeof window.TextEncoder !== 'function') {
+          resolve(null);
+          return;
+        }
+        window.crypto.subtle.digest('SHA-256', new window.TextEncoder().encode(String(text))).then(function (buf) {
+          var bytes = new Uint8Array(buf);
+          var out = '';
+          for (var i = 0; i < bytes.length; i++) out += ('0' + bytes[i].toString(16)).slice(-2);
+          resolve(out);
+        }).catch(function () { resolve(null); });
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  function v2MigrationBackupConfirmed() {
+    var b = v2MigrationBackupInfo();
+    if (!b || !b.sha256) return false;
+    try { return localStorage.getItem(LS_V2_MIGRATION_ACK) === b.sha256; } catch (e) { return false; }
+  }
+
+  function v2MigrationSetBackupAck(on) {
+    var b = v2MigrationBackupInfo();
+    if (!b || !b.sha256) return false;
+    try {
+      if (on) {
+        localStorage.setItem(LS_V2_MIGRATION_ACK, b.sha256);
+        return localStorage.getItem(LS_V2_MIGRATION_ACK) === b.sha256;
+      }
+      localStorage.removeItem(LS_V2_MIGRATION_ACK);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function v2MigrationClearBackupAck() {
+    try { localStorage.removeItem(LS_V2_MIGRATION_ACK); } catch (e) {}
+  }
+
   function v2MigrationLedger() {
     var o = v2MigrationReadJson(LS_V2_MIGRATION_LEDGER, null);
     if (!o || typeof o !== 'object' || o.v !== 1 || !o.entries || typeof o.entries !== 'object') {
@@ -2915,7 +2987,7 @@
 
   function v2MigrationBackupInfo() {
     var o = v2MigrationReadJson(LS_V2_MIGRATION_BACKUP, null);
-    if (!o || o.v !== 1 || !Array.isArray(o.trips) || !Array.isArray(o.tripGear) ||
+    if (!o || (o.v !== 1 && o.v !== 2) || !Array.isArray(o.trips) || !Array.isArray(o.tripGear) ||
         !Array.isArray(o.usage)) return null;
     return o;
   }
@@ -2933,14 +3005,26 @@
     } catch (e) {}
   }
 
-  function v2MigrationSaveBackup() {
+  function v2MigrationSaveBackup(done) {
+    done = typeof done === 'function' ? done : function () {};
     if (v2MigrationHasProgress()) {
       toast('已开始迁移，不能覆盖初始备份');
+      done(false);
+      return false;
+    }
+    var text;
+    try {
+      text = exportBackup();
+    } catch (e) {
+      toast('备份导出失败，未开始迁移');
+      done(false);
       return false;
     }
     var snap = {
-      v: 1,
+      v: 2,
       at: Date.now(),
+      sha256: '',
+      bytes: String(text || '').length,
       trips: glV2Clone(DB.trips || []),
       tripGear: glV2Clone(DB.tripGear || []),
       usage: glV2Clone(DB.usage || []),
@@ -2948,16 +3032,26 @@
         try { return localStorage.getItem(LS_DATA_MODEL); } catch (e) { return null; }
       })()
     };
-    var raw = JSON.stringify(snap);
-    try {
-      localStorage.setItem(LS_V2_MIGRATION_BACKUP, raw);
-      if (localStorage.getItem(LS_V2_MIGRATION_BACKUP) !== raw) throw new Error('readback');
-    } catch (e) {
-      toast('迁移前备份写入失败，未开始迁移');
-      return false;
-    }
-    exportBackup();
-    toast('已导出备份，并保留本机迁移回滚快照');
+    v2MigrationSha256(text).then(function (hash) {
+      if (!hash) {
+        toast('备份 SHA-256 计算失败，未开始迁移');
+        done(false);
+        return;
+      }
+      snap.sha256 = hash;
+      var raw = JSON.stringify(snap);
+      try {
+        localStorage.setItem(LS_V2_MIGRATION_BACKUP, raw);
+        if (localStorage.getItem(LS_V2_MIGRATION_BACKUP) !== raw) throw new Error('readback');
+      } catch (e) {
+        toast('迁移前备份写入失败，未开始迁移');
+        done(false);
+        return;
+      }
+      v2MigrationClearBackupAck();
+      toast('已导出备份，SHA-256：' + hash.slice(0, 12) + '…；请确认已保存');
+      done(true);
+    });
     return true;
   }
 
@@ -2981,7 +3075,10 @@
       else localStorage.setItem(LS_DATA_MODEL, String(b.dataModelVersion));
       localStorage.removeItem(LS_V2_MIGRATION_DONE);
     } catch (e) {}
-    var ok = saveAll();
+    var ok = false;
+    v2MigrationWriteActive = true;
+    try { ok = saveAll(); }
+    finally { v2MigrationWriteActive = false; }
     if (!ok) {
       DB = oldDB;
       STAGE3_V2_CREATE = oldGate;
@@ -2994,6 +3091,7 @@
       return false;
     }
     try { localStorage.removeItem(LS_V2_MIGRATION_LEDGER); } catch (e) {}
+    v2MigrationClearBackupAck();
     var restoreInv = invalidateSyncBaseline('migration');
     if (restoreInv === 'failed') {
       toast('已恢复数据，但同步基线失效失败；同步保持暂停');
@@ -3002,11 +3100,15 @@
     }
     state.v2MigrationPreview = null;
     state.v2MigrationBasis = {};
+    state.v2MigrationBatchRunning = false;
+    state.v2MigrationBatchDone = 0;
+    state.v2MigrationBatchTotal = 0;
     renderTrips();
     renderStats();
     renderMine();
     if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
     renderV2MigrationSheet();
+    v2MigrationUpdateFreezeBanner();
     toast('已恢复迁移前备份');
     return true;
   }
@@ -3080,10 +3182,12 @@
     });
     var activeUsage = usageForTrip(trip.id);
     var usagePairs = Object.create(null);
+    var usageAssetIds = Object.create(null);
     activeUsage.forEach(function (u) {
       var k = String(u.assetId || '');
       if (usagePairs[k]) addIssue('block', '同一资产有多条有效使用记录：' + k);
       usagePairs[k] = true;
+      usageAssetIds[k] = true;
     });
     var selfId = members[0].id;
     var gears = gearList.map(function (g) {
@@ -3093,6 +3197,8 @@
       out.shareIds = [];
       var inc = Math.max(1, Math.floor(Number(g.useIncrement) || 1));
       if (trip.status === '已完成' && g.actualUse === true) {
+        var hasUsage = !!usageAssetIds[String(g.assetId || '')];
+        if (!hasUsage) addIssue('warn', '装备缺少使用记录（usage）：' + (g.assetName || g.assetId));
         var unit = v2ResolveUnitCents(g.assetId, DB.usage);
         out.costSnapshotUseCount = inc;
         out.costSnapshotAt = now;
@@ -3101,7 +3207,7 @@
         if (unit == null) {
           out.costSnapshotCents = null;
           out.costSnapshotUnitCents = null;
-          addIssue('warn', '装备缺少可用单次成本：' + (g.assetName || g.assetId));
+          if (hasUsage) addIssue('warn', '装备缺少可用单次成本：' + (g.assetName || g.assetId));
         } else {
           var snap = glV2SnapshotFromUnit(unit, inc);
           if (snap == null) {
@@ -3162,17 +3268,20 @@
     return true;
   }
 
-  function v2MigrationApply(tripId, basis) {
+  function v2MigrationApply(tripId, basis, opts) {
+    opts = opts || {};
     var t = (DB.trips || []).filter(function (x) { return x && x.id === tripId && !x.deleted; })[0];
     if (!t) { toast('行程不存在'); return false; }
     if (glStage3TripModel(t.costModel) === 2) { toast('这条行程已经是 V2'); return false; }
     if (!v2MigrationBackupInfo()) { toast('请先导出迁移前备份'); return false; }
+    if (!v2MigrationBackupConfirmed()) { toast('请先确认已保存备份文件'); return false; }
     var plan = v2MigrationBuildPlan(t, basis, Date.now());
     if (!plan.ok) {
-      toast(plan.issues.filter(function (x) { return x.level === 'block'; })[0].text);
+      var block = plan.issues.filter(function (x) { return x.level === 'block'; })[0];
+      toast(block ? block.text : '迁移计划存在阻塞');
       return false;
     }
-    if (!window.confirm('确认把「' + t.name + '」升级为 V2？\n旧汇总会转为带“旧数据估算”标记的费用；历史原始字段会保留。')) return false;
+    if (!opts.batch && !window.confirm('确认把「' + t.name + '」升级为 V2？\n旧汇总会转为带“旧数据估算”标记的费用；历史原始字段会保留。')) return false;
     var ok = false;
     v2MigrationWriteActive = true;
     try {
@@ -3199,7 +3308,7 @@
     }
     if (!ok) {
       v2MigrationRecord(tripId, { at: Date.now(), basis: basis, status: 'failed', message: '原子提交失败' });
-      renderV2MigrationSheet();
+      if (!opts.noRender) renderV2MigrationSheet();
       return false;
     }
     setV2MigrationActive(true);
@@ -3208,25 +3317,228 @@
       oldTotal: plan.oldTotal, newTotal: plan.newTotal
     });
     state.v2MigrationPreview = null;
-    renderTrips();
-    renderStats();
-    renderMine();
-    if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
+    if (!opts.noRender) {
+      renderTrips();
+      renderStats();
+      renderMine();
+      if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
+      renderV2MigrationSheet();
+      toast('已迁移：' + t.name);
+    }
+    v2MigrationUpdateFreezeBanner();
+    return true;
+  }
+
+  function v2MigrationAudit() {
+    var all = DB.trips || [];
+    var candidates = v2MigrationCandidates();
+    var audit = {
+      candidates: candidates.length,
+      selected: 0,
+      missingBasis: 0,
+      v2: 0,
+      demo: 0,
+      deleted: 0,
+      unknown: [],
+      blocked: [],
+      warnings: [],
+      failed: [],
+      done: 0
+    };
+    all.forEach(function (t) {
+      if (!t) return;
+      if (t.deleted) { audit.deleted++; return; }
+      if (t.demo) { audit.demo++; return; }
+      var m = glStage3TripModel(t.costModel);
+      if (m === 2) audit.v2++;
+      if (m === 99) audit.unknown.push({ id: t.id, name: t.name || '未命名行程' });
+    });
+    candidates.forEach(function (t) {
+      var basis = state.v2MigrationBasis[t.id] || '';
+      if (!basis) { audit.missingBasis++; return; }
+      audit.selected++;
+      var plan = v2MigrationBuildPlan(t, basis, Date.now());
+      (plan.issues || []).forEach(function (x) {
+        var item = { id: t.id, name: t.name || '未命名行程', text: x.text };
+        if (x.level === 'block') audit.blocked.push(item);
+        else audit.warnings.push(item);
+      });
+    });
+    var l = v2MigrationLedger();
+    Object.keys(l.entries).forEach(function (id) {
+      var e = l.entries[id];
+      if (e && e.status === 'failed') audit.failed.push({ id: id, message: e.message || '迁移失败' });
+      if (e && e.status === 'done') audit.done++;
+    });
+    return audit;
+  }
+
+  function v2MigrationAuditHtml(a) {
+    function stat(label, value, cls) {
+      return '<div class="migration-audit-stat' + (cls ? ' ' + cls : '') + '"><b>' + value + '</b><span>' + esc(label) + '</span></div>';
+    }
+    function issueList(title, items, cls) {
+      if (!items.length) return '';
+      var out = items.slice(0, 8).map(function (x) {
+        return '<div class="migration-audit-item' + (cls ? ' ' + cls : '') + '">' +
+          esc(x.name || x.id) + '：' + esc(x.text || x.message || '') + '</div>';
+      }).join('');
+      if (items.length > 8) out += '<div class="migration-audit-more">还有 ' + (items.length - 8) + ' 项</div>';
+      return '<div class="migration-audit-list"><b>' + esc(title) + '</b>' + out + '</div>';
+    }
+    var unknownNames = a.unknown.slice(0, 8).map(function (x) { return esc(x.name); }).join('、');
+    if (a.unknown.length > 8) unknownNames += ' 等 ' + a.unknown.length + ' 条';
+    return '<div class="form-card">' +
+      '<div class="migration-audit-grid">' +
+        stat('待迁移', a.candidates) +
+        stat('已选口径', a.selected) +
+        stat('未选口径', a.missingBasis, a.missingBasis ? 'danger' : '') +
+        stat('已迁移', a.done) +
+        stat('失败台账', a.failed.length, a.failed.length ? 'danger' : '') +
+        stat('未知模型', a.unknown.length, a.unknown.length ? 'warn' : '') +
+      '</div>' +
+      (a.missingBasis ? '<p class="form-tip migration-danger">还有 ' + a.missingBasis + ' 条未选人数口径；未选不能批量或启用。</p>' : '') +
+      issueList('阻塞项', a.blocked, 'block') +
+      issueList('警告项', a.warnings, 'warn') +
+      issueList('失败台账', a.failed, 'block') +
+      (unknownNames ? '<p class="form-tip">未知模型（只读，不迁移）：' + unknownNames + '</p>' : '') +
+      (a.candidates === 0 && !a.failed.length && !a.missingBasis ? '<p class="form-tip">没有待迁移的真实 V1；确认备份后可启用。</p>' : '') +
+      '</div>';
+  }
+
+  function v2MigrationFreezeNeeded() {
+    if (V2_MIGRATION_DONE && STAGE3_V2_CREATE) return false;
+    return !!(V2_MIGRATION_ACTIVE || (!STAGE3_V2_CREATE && glStage3HasV2(DB.trips)));
+  }
+
+  function v2MigrationBusinessFrozen() {
+    if (v2MigrationWriteActive) return false;
+    return v2MigrationFreezeNeeded();
+  }
+
+  function v2MigrationBlockBusinessWrite() {
+    if (!v2MigrationBusinessFrozen()) return false;
+    toast('迁移进行中，保存已暂停；请先继续迁移或恢复备份');
+    return true;
+  }
+
+  function v2MigrationUpdateFreezeBanner() {
+    var el = $('#v2-migration-freeze');
+    if (!v2MigrationFreezeNeeded()) {
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+      document.body.classList.remove('migration-frozen');
+      migrationFrozenWarned = false;
+      return;
+    }
+    document.body.classList.add('migration-frozen');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'v2-migration-freeze';
+      el.className = 'migration-freeze';
+      el.setAttribute('role', 'alert');
+      document.body.appendChild(el);
+    }
+    var active = V2_MIGRATION_ACTIVE;
+    el.innerHTML = '<div class="migration-freeze-main"><b>' +
+      (active ? '迁移进行中 · 保存和同步已暂停' : '存在未启用的 V2 数据 · 保存和同步已暂停') +
+      '</b><small>为保护数据，迁移完成前不能新增或编辑；可继续迁移或恢复备份。</small></div>' +
+      '<div class="migration-freeze-actions">' +
+        '<button type="button" data-migration-freeze="continue">继续迁移</button>' +
+        '<button type="button" data-migration-freeze="restore">恢复备份</button>' +
+      '</div>';
+  }
+
+  function v2MigrationBatchRun() {
+    if (state.v2MigrationBatchRunning) return false;
+    var candidates = v2MigrationCandidates();
+    if (!candidates.length) { toast('没有待迁移行程'); return false; }
+    if (!v2MigrationBackupConfirmed()) { toast('请先导出并确认已保存备份'); return false; }
+    var audit = v2MigrationAudit();
+    if (audit.missingBasis) {
+      toast('还有 ' + audit.missingBasis + ' 条未选人数口径');
+      return false;
+    }
+    if (audit.blocked.length) {
+      toast('有 ' + audit.blocked.length + ' 个阻塞项，先处理后再批量');
+      return false;
+    }
+    var jobs = [];
+    for (var i = 0; i < candidates.length; i++) {
+      var t = candidates[i];
+      var basis = state.v2MigrationBasis[t.id];
+      var plan = v2MigrationBuildPlan(t, basis, Date.now());
+      if (!plan.ok) {
+        var block = plan.issues.filter(function (x) { return x.level === 'block'; })[0];
+        toast('「' + t.name + '」' + (block ? block.text : '存在阻塞'));
+        return false;
+      }
+      jobs.push({ id: t.id, basis: basis });
+    }
+    if (!window.confirm('将按已选口径依次迁移 ' + jobs.length + ' 条行程。\n每条仍单独原子提交；遇到失败会停止。继续？')) return false;
+    state.v2MigrationBatchRunning = true;
+    state.v2MigrationBatchDone = 0;
+    state.v2MigrationBatchTotal = jobs.length;
     renderV2MigrationSheet();
-    toast('已迁移：' + t.name);
+    var idx = 0;
+    var okCount = 0;
+    function finish(msg) {
+      state.v2MigrationBatchRunning = false;
+      state.v2MigrationBatchDone = okCount;
+      renderTrips();
+      renderStats();
+      renderMine();
+      if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
+      renderV2MigrationSheet();
+      v2MigrationUpdateFreezeBanner();
+      toast(msg);
+    }
+    function step() {
+      if (idx >= jobs.length) {
+        finish('批量迁移完成：成功 ' + okCount + ' 条');
+        return;
+      }
+      var job = jobs[idx++];
+      var ok = v2MigrationApply(job.id, job.basis, { batch: true, noRender: true });
+      if (!ok) {
+        finish('批量迁移停止：成功 ' + okCount + ' 条，当前条失败/阻塞');
+        return;
+      }
+      okCount++;
+      state.v2MigrationBatchDone = okCount;
+      renderV2MigrationSheet();
+      setTimeout(step, 0);
+    }
+    setTimeout(step, 0);
     return true;
   }
 
   function v2MigrationCanEnable() {
-    return v2MigrationCandidates().length === 0 && !!v2MigrationBackupInfo();
+    var audit = v2MigrationAudit();
+    var b = v2MigrationBackupInfo();
+    return audit.candidates === 0 &&
+      audit.missingBasis === 0 &&
+      audit.blocked.length === 0 &&
+      audit.failed.length === 0 &&
+      !!b && !!b.sha256 && v2MigrationBackupConfirmed();
   }
 
   function v2MigrationEnable() {
-    if (!v2MigrationCanEnable()) {
-      toast('仍有 V1 行程未迁移，或缺少迁移前备份');
+    var audit = v2MigrationAudit();
+    if (!v2MigrationBackupInfo() || !v2MigrationBackupConfirmed()) {
+      toast('请先导出并确认已保存备份');
       return false;
     }
-    if (!window.confirm('确认所有合法 V1 已迁移并核对完成？启用后新行程默认 V2，V1 只读。')) return false;
+    if (!v2MigrationCanEnable()) {
+      if (audit.candidates) toast('还有 ' + audit.candidates + ' 条 V1 未迁移');
+      else if (audit.failed.length) toast('还有 ' + audit.failed.length + ' 条失败台账未处理');
+      else if (audit.blocked.length) toast('还有 ' + audit.blocked.length + ' 个阻塞项未处理');
+      else toast('迁移前审计未通过');
+      return false;
+    }
+    var msg = '确认所有合法 V1 已迁移并核对完成？\n' +
+      '待迁移：' + audit.candidates + ' 条；失败台账：' + audit.failed.length + ' 条；未知模型：' + audit.unknown.length + ' 条（保留只读）。\n' +
+      '启用后新行程默认 V2，V1 只读。';
+    if (!window.confirm(msg)) return false;
     if (invalidateSyncBaseline('migration') === 'failed') {
       toast('同步基线失效失败，未启用 V2');
       return false;
@@ -3250,10 +3562,14 @@
       toast('启用保存失败，已保持原状态');
       return false;
     }
+    state.v2MigrationBatchRunning = false;
+    state.v2MigrationBatchDone = 0;
+    state.v2MigrationBatchTotal = 0;
     closeSheet('#v2-migration-sheet');
     renderTrips();
     renderStats();
     renderMine();
+    v2MigrationUpdateFreezeBanner();
     toast('V2 已启用；新行程默认使用 V2');
     return true;
   }
@@ -3296,6 +3612,8 @@
     var candidates = v2MigrationCandidates();
     var backup = v2MigrationBackupInfo();
     var ledger = v2MigrationLedger();
+    var audit = v2MigrationAudit();
+    var ack = v2MigrationBackupConfirmed();
     var skipped = (DB.trips || []).filter(function (t) {
       return t && !t.deleted && (t.demo || glStage3TripModel(t.costModel) === 2 || glStage3TripModel(t.costModel) === 99);
     });
@@ -3328,23 +3646,64 @@
       html += '<p class="form-tip">跳过：' + skipped.length + ' 条（demo / 已迁移 V2 / 未知模型）。</p>';
     }
     list.innerHTML = html;
+    var batchBox = $('#v2-migration-batch');
+    if (batchBox) {
+      var canBatch = candidates.length > 0 &&
+        audit.missingBasis === 0 &&
+        audit.blocked.length === 0 &&
+        !!backup && !!backup.sha256 && ack &&
+        !state.v2MigrationBatchRunning;
+      var batchLabel = state.v2MigrationBatchRunning
+        ? '批量迁移中… ' + state.v2MigrationBatchDone + '/' + state.v2MigrationBatchTotal
+        : '批量迁移已选口径';
+      batchBox.innerHTML = '<div class="form-card"><b>批量迁移</b>' +
+        '<p class="form-tip">待迁移 ' + candidates.length + ' 条 · 已选口径 ' + audit.selected + ' 条' +
+          (audit.missingBasis ? ' · 未选 ' + audit.missingBasis + ' 条' : '') + '</p>' +
+        '<button type="button" class="btn-main ghost" id="v2-migration-batch-btn"' +
+          (canBatch ? '' : ' disabled') + '>' + esc(batchLabel) + '</button>' +
+        (audit.missingBasis ? '<p class="form-tip">每条行程必须先选人数口径；未选不能批量。</p>' : '') +
+        (audit.blocked.length ? '<p class="form-tip migration-danger">有 ' + audit.blocked.length + ' 个阻塞项，先处理后再批量。</p>' : '') +
+        (audit.failed.length ? '<p class="form-tip">有 ' + audit.failed.length + ' 条失败台账；批量会重试，成功后覆盖台账。</p>' : '') +
+        '</div>';
+    }
+    var auditBox = $('#v2-migration-audit');
+    if (auditBox) auditBox.innerHTML = v2MigrationAuditHtml(audit);
     var backupBox = $('#v2-migration-backup');
     if (backupBox) {
-      backupBox.innerHTML = backup
-        ? '<div class="form-card"><b>迁移前备份已建立</b><p class="form-tip">时间：' +
-          esc(new Date(backup.at).toLocaleString()) + ' · 本机回滚快照已保存。建议同时保留导出的 JSON 文件。</p></div>'
-        : '<div class="form-card"><b>尚未建立迁移前备份</b><p class="form-tip">必须先导出完整备份；未建立时不能迁移。</p></div>';
+      if (!backup) {
+        backupBox.innerHTML = '<div class="form-card"><b>尚未建立迁移前备份</b><p class="form-tip">必须先导出完整备份；未建立时不能迁移。</p></div>';
+      } else {
+        var backupCount = (backup.trips || []).length + ' 条行程 · ' +
+          (backup.tripGear || []).length + ' 条装备 · ' + (backup.usage || []).length + ' 条 usage';
+        backupBox.innerHTML = '<div class="form-card"><b>迁移前备份已建立</b>' +
+          '<p class="form-tip">时间：' + esc(new Date(backup.at).toLocaleString()) + ' · ' + esc(backupCount) + '</p>' +
+          (backup.sha256
+            ? '<p class="form-tip migration-hash-line">SHA-256：<code class="migration-hash">' + esc(backup.sha256) + '</code></p>' +
+              '<label class="migration-ack"><input type="checkbox" data-v2-backup-ack' + (ack ? ' checked' : '') + '> 我已保存备份文件</label>'
+            : '<p class="form-tip migration-danger">这份备份没有 SHA-256，请重新导出备份。</p>') +
+          '</div>';
+      }
     }
     var restoreBtn = $('#v2-migration-restore-btn');
     if (restoreBtn) restoreBtn.classList.toggle('hidden', !backup);
     var enableBtn = $('#v2-migration-enable');
     if (enableBtn) {
       enableBtn.disabled = !v2MigrationCanEnable();
-      enableBtn.textContent = candidates.length ? '完成并启用 V2（还有 ' + candidates.length + ' 条）' : '完成并启用 V2';
+      if (candidates.length) enableBtn.textContent = '完成并启用 V2（还有 ' + candidates.length + ' 条）';
+      else if (!backup) enableBtn.textContent = '请先导出备份';
+      else if (!backup.sha256) enableBtn.textContent = '备份缺少 SHA-256';
+      else if (!ack) enableBtn.textContent = '请先确认已保存备份';
+      else if (audit.failed.length) enableBtn.textContent = '先处理失败台账';
+      else enableBtn.textContent = '完成并启用 V2';
     }
     var tip = $('#v2-migration-tip');
-    if (tip) tip.textContent = 'D1=A：demo 保留 V1；迁移只处理真实 V1。每条先选人数口径并预览，再迁移。';
+    if (tip) {
+      tip.textContent = V2_MIGRATION_ACTIVE
+        ? '迁移进行中：保存和同步已暂停；完成或恢复备份前不能新增/编辑。每条仍需先选人数口径。'
+        : 'D1=A：demo 保留 V1；迁移只处理真实 V1。每条先选人数口径并预览，再迁移；备份需 SHA-256 并确认已保存。';
+    }
     $('#v2-migration-preview').innerHTML = v2MigrationPreviewHtml(state.v2MigrationPreview);
+    v2MigrationUpdateFreezeBanner();
   }
 
   function openV2MigrationSheet() {
@@ -4012,6 +4371,7 @@
   }
 
   function addItemToGear(it) {
+    if (v2MigrationBlockBusinessWrite()) return;
     if (!it) return;
     var same = DB.gear.find(function (g) {
       return !g.deleted && g.name.trim() === String(it.name || '').trim();
@@ -4213,6 +4573,7 @@
 
   function saveEditor(e) {
     e.preventDefault();
+    if (v2MigrationBlockBusinessWrite()) return;
     var f = $('#editor-form');
     var el = f.elements;
 
@@ -4764,6 +5125,7 @@
   /* 把拖动结果写成 order 字段：先按当前顺序整理成完整列表，
      再把拖动的条目插到目标位置，最后统一编号 0、1、2… */
   function reorderRecord(kind, dragId, opts) {
+    if (v2MigrationBlockBusinessWrite()) return false;
     opts = opts || {};
     var recs = kind === 'asset' ? DB.items : DB.gear;
     var baseCmp = kind === 'asset' ? assetBaseCmp : gearBaseCmp;
@@ -5036,6 +5398,7 @@
 
   function saveGearEditor(e) {
     e.preventDefault();
+    if (v2MigrationBlockBusinessWrite()) return;
     var el = $('#geditor-form').elements;
     var name = el.name.value.trim();
     if (!name) { toast('请填写装备名称'); return; }
@@ -5107,6 +5470,7 @@
 
   /* 删除装备资料：只删卡，引用它的资产全部解绑、保留 */
   function removeGear(gearId) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var g = DB.gear.find(function (x) { return x.id === gearId; });
     if (!g) return;
     var refs = gearRefs(gearId);
@@ -5143,6 +5507,7 @@
 
   /* 移出资产：删掉资产这条记录并解除关联，装备库资料卡保留 */
   function removeFromAssets(id) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var it = DB.items.find(function (x) { return x.id === id; });
     if (!it || !it.catalogId) return;
     if (!confirm('把「' + it.name + '」移出资产？\n装备库里的资料卡会保留，之后两侧不再同步。')) return;
@@ -5956,6 +6321,7 @@
   }
 
   function addCat() {
+    if (v2MigrationBlockBusinessWrite()) return;
     var input = $('#cat-new');
     var name = input.value.trim();
     if (!name) { toast('先输入分类名称'); input.focus(); return; }
@@ -5971,6 +6337,7 @@
   }
 
   function renameCat(name) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var next = window.prompt('把「' + name + '」改成：', name);
     if (next == null) return;
     next = String(next).trim();
@@ -5994,6 +6361,7 @@
   }
 
   function deleteCat(name) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var all = allCats();
     if (all.length <= 1) { toast('至少保留一个分类'); return; }
     var n = 0;
@@ -7364,6 +7732,7 @@
   }
 
   function confirmImportPlan() {
+    if (v2MigrationBlockBusinessWrite()) return;
     if (pendingImportPlan) commitImportPlan(pendingImportPlan);
   }
 
@@ -7385,6 +7754,7 @@
   }
 
   function importApplyDiskState(states) {
+    if (v2MigrationBlockBusinessWrite()) return;
     if (states.db === 'new') {
       try {
         var raw = localStorage.getItem(LS);
@@ -7825,8 +8195,8 @@
   }
 
   /* ---------- 全量备份（JSON） ---------- */
-  function exportBackup() {
-    var data = {
+  function buildBackupPayload() {
+    return {
       app: 'gear-ledger',
       version: 4,
       dataModel: 2,
@@ -7838,13 +8208,19 @@
       usage: DB.usage,
       templates: DB.templates
     };
-    var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  }
+
+  function exportBackup() {
+    var data = buildBackupPayload();
+    var text = JSON.stringify(data, null, 2);
+    var blob = new Blob([text], { type: 'application/json' });
     var a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = '装备台账_备份_' + todayStr() + '.json';
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
     toast('已导出备份');
+    return text;
   }
 
   /* 导入去重用的指纹：名称去掉所有空格、英文转小写，再加实付总额。
@@ -8202,6 +8578,7 @@
   }
 
   function applyCleanupPlan(plan) {
+    if (v2MigrationBlockBusinessWrite()) return false;
     if (plan.blockedBySystemTemplates) return false;
     var now = Date.now();
     applyDemoCleanup(DB, plan.demo);
@@ -8222,6 +8599,7 @@
   }
 
   function importBackup(file) {
+    if (v2MigrationBlockBusinessWrite()) return;
     readImportText(file, function (text) {
       var plan = buildBackupImportPlan(text, file && file.name ? file.name : 'JSON 备份');
       if (plan) openImportPreview(plan);
@@ -8751,6 +9129,7 @@
 
   function saveTripEditor(e) {
     e.preventDefault();
+    if (v2MigrationBlockBusinessWrite()) return;
     var stage3Existing = state.tripEditingId
       ? (DB.trips || []).find(function (t) { return t.id === state.tripEditingId; })
       : null;
@@ -11124,6 +11503,7 @@
   }
 
   function startTrip(id) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(id);
     if (!t || glStage3TripModel(t.costModel) === 99) return;
     if (v2MigrationBlockLegacy(t)) return;
@@ -11151,6 +11531,7 @@
   }
 
   function reopenTrip(id) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(id);
     if (!t || glStage3TripModel(t.costModel) === 99) return;
     if (v2MigrationBlockLegacy(t)) return;
@@ -11178,6 +11559,7 @@
   }
 
   function rollbackTripUsage(tripId) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var now = Date.now();
     (DB.usage || []).forEach(function (u) {
       if (u && !u.deleted && u.tripId === tripId) {
@@ -11230,6 +11612,7 @@
   }
 
   function cancelTrip(id) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(id);
     if (!t || glStage3TripModel(t.costModel) === 99) return;
     if (v2MigrationBlockLegacy(t)) return;
@@ -11319,6 +11702,7 @@
   }
 
   function removeTripGear(id) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var g = (DB.tripGear || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!g) return;
     var trip = tripById(g.tripId);
@@ -11340,6 +11724,7 @@
     toastIfSaved('已从清单移除', {
       action: '撤销',
       onAction: function () {
+        if (v2MigrationBlockBusinessWrite()) return;
         g.deleted = false;
         g.actualUse = prevUse;
         g.updatedAt = Date.now();
@@ -11511,6 +11896,7 @@
   }
 
   function confirmTrip() {
+    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(state.confirmTripId);
     if (!t) return;
     if (v2MigrationBlockLegacy(t)) return;
@@ -11593,6 +11979,7 @@
 
   function saveManualUsage(e) {
     e.preventDefault();
+    if (v2MigrationBlockBusinessWrite()) return;
     var it = assetById(state.usageAssetId);
     if (!it) return;
     var mode = useModeOf(it);
@@ -11616,6 +12003,7 @@
   }
 
   function quickUse(assetId) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var it = assetById(assetId);
     if (!it) return;
     if (useModeOf(it) !== 'manual') { toast('这件物品不使用手动计数'); return; }
@@ -11632,6 +12020,7 @@
     toastIfSaved('已记 1 次使用 · ' + it.name, {
       action: '撤销',
       onAction: function () {
+        if (v2MigrationBlockBusinessWrite()) return;
         rec.deleted = true;
         rec.updatedAt = Date.now();
         saveAll();
@@ -11709,6 +12098,7 @@
   }
 
   function deleteUsageRecord(id) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var u = (DB.usage || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!u) return;
     if (u.tripId && v2MigrationBlockLegacy(tripById(u.tripId))) return;
@@ -11733,6 +12123,7 @@
     toastIfSaved('已撤销这条使用记录', {
       action: '恢复',
       onAction: function () {
+        if (v2MigrationBlockBusinessWrite()) return;
         var ts = Date.now();
         u.deleted = false;
         u.updatedAt = ts;
@@ -11974,6 +12365,7 @@
 
   function saveTemplateEditor(e) {
     e.preventDefault();
+    if (v2MigrationBlockBusinessWrite()) return;
     var f = $('#tpl-form');
     var el = f.elements;
     var name = String(el.name.value || '').trim();
@@ -12004,6 +12396,7 @@
   }
 
   function deleteTemplate(id) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var t = (DB.templates || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!t || t.system) return;
     if (!window.confirm('删除模板「' + t.name + '」？')) return;
@@ -12017,6 +12410,7 @@
   }
 
   function copySystemTemplate() {
+    if (v2MigrationBlockBusinessWrite()) return;
     var t = (DB.templates || []).find(function (x) { return x.id === state.tplViewId && !x.deleted; });
     if (!t) return;
     var now = Date.now();
@@ -12099,6 +12493,7 @@
   }
 
   function addPicked() {
+    if (v2MigrationBlockBusinessWrite()) return;
     var ids = Object.keys(state.pickerSelected);
     if (!ids.length) { toast('先选几件装备'); return; }
     var now = Date.now();
@@ -12319,6 +12714,7 @@
   }
 
   function softDeleteTrip(id, opts) {
+    if (v2MigrationBlockBusinessWrite()) return;
     opts = opts || {};
     var t = tripById(id);
     if (!t) return;
@@ -12339,6 +12735,7 @@
     toastIfSaved(opts.msg || '行程已删除', {
       action: '撤销',
       onAction: function () {
+        if (v2MigrationBlockBusinessWrite()) return;
         var ts = Date.now();
         t.deleted = false;
         t.updatedAt = ts;
@@ -12385,6 +12782,7 @@
   }
 
   function rollbackAndDeleteTrip(id) {
+    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(id);
     if (!t) return;
     if (glStage3TripModel(t.costModel) === 2) { deleteTripFlowV2(t, 'rollback'); return; }
@@ -12586,7 +12984,13 @@
     if (fav) {
       ev.stopPropagation();
       var g = DB.gear.find(function (x) { return x.id === fav.getAttribute('data-fav'); });
-      if (g) { g.fav = !g.fav; g.updatedAt = Date.now(); saveAll(); renderGear(); }
+      if (g) {
+        if (v2MigrationBlockBusinessWrite()) return;
+        g.fav = !g.fav;
+        g.updatedAt = Date.now();
+        saveAll();
+        renderGear();
+      }
       return;
     }
 
@@ -12854,6 +13258,7 @@
     if (el.closest('#cat-add')) { addCat(); return; }
     var catOut = el.closest('[data-cat-outdoor]');
     if (catOut) {
+      if (v2MigrationBlockBusinessWrite()) return;
       var ocName = catOut.getAttribute('data-cat-outdoor');
       if (!OUTDOOR_CATS) OUTDOOR_CATS = {};
       OUTDOOR_CATS[ocName] = !isOutdoorCat(ocName);
@@ -12873,9 +13278,17 @@
     // OPT-05：清理确认弹层
     if (el.closest('#btn-clean-run')) { confirmCleanSheet(); return; }
 
-    if (el.closest('#v2-migration-backup-btn')) { v2MigrationSaveBackup(); renderV2MigrationSheet(); return; }
+    if (el.closest('#v2-migration-backup-btn')) { v2MigrationSaveBackup(function () { renderV2MigrationSheet(); }); return; }
     if (el.closest('#v2-migration-restore-btn')) { v2MigrationRestoreBackup(); return; }
     if (el.closest('#v2-migration-enable')) { v2MigrationEnable(); return; }
+    if (el.closest('#v2-migration-batch-btn')) { v2MigrationBatchRun(); return; }
+    var freezeAct = el.closest('[data-migration-freeze]');
+    if (freezeAct) {
+      var freezeMode = freezeAct.getAttribute('data-migration-freeze');
+      if (freezeMode === 'continue') openV2MigrationSheet();
+      else if (freezeMode === 'restore') v2MigrationRestoreBackup();
+      return;
+    }
     var v2PreviewBtn = el.closest('[data-v2-preview]');
     if (v2PreviewBtn) {
       var pvTrip = tripById(v2PreviewBtn.getAttribute('data-v2-preview'));
@@ -13146,6 +13559,7 @@
   $('#btn-del').addEventListener('click', function () {
     var it = DB.items.find(function (x) { return x.id === state.detailId; });
     if (!it) return;
+    if (v2MigrationBlockBusinessWrite()) return;
     var prevGearId = it.catalogId || null;
     var linkedGear = prevGearId
       ? DB.gear.find(function (g) { return g.id === prevGearId && !g.deleted; })
@@ -13158,6 +13572,7 @@
     toastIfSaved(linkedGear ? '已删除并解绑，装备库资料卡保留' : '已删除', {
       action: '撤销',
       onAction: function () {
+        if (v2MigrationBlockBusinessWrite()) return;
         it.deleted = false;
         it.catalogId = prevGearId;
         it.updatedAt = Date.now();
@@ -13307,6 +13722,11 @@
       if (item) item.required = !!el.checked;
       return;
     }
+    if (el.hasAttribute && el.hasAttribute('data-v2-backup-ack')) {
+      if (!v2MigrationSetBackupAck(el.checked)) toast('备份确认写入失败，请重试');
+      renderV2MigrationSheet();
+      return;
+    }
     if (el.hasAttribute && el.hasAttribute('data-v2-basis')) {
       var vbTrip = el.getAttribute('data-v2-basis');
       state.v2MigrationBasis[vbTrip] = el.value;
@@ -13373,6 +13793,7 @@
   applyTheme();
   applyCur();
   renderMine();
+  v2MigrationUpdateFreezeBanner();
 
   if (window.matchMedia) {
     var mq = window.matchMedia('(prefers-color-scheme: dark)');
