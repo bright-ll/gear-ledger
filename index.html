@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>装备台账 · 山野手账</title>
-<link rel="stylesheet" href="styles.css?v=45">
+<link rel="stylesheet" href="styles.css?v=47">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
@@ -684,24 +684,14 @@
         <label class="row"><span>返回日期</span><input type="date" name="endDate" required></label>
         <label class="row"><span>行程类型</span><select name="type" id="trip-type"></select></label>
         <label class="row"><span>状态</span><select name="status" id="trip-status"></select></label>
-        <label class="row" id="trip-companions-row"><span>同行人数</span><input type="number" name="companions" min="0" step="1" inputmode="numeric" placeholder="选填"></label>
       </div>
-      <p class="form-tip hidden" id="trip-v2-note">成员保存后可在行程详情里添加和管理。</p>
+      <p class="form-tip">成员保存后可在行程详情里添加和管理。</p>
 
       <div class="form-section">路线与天气</div>
       <div class="form-card">
         <label class="row"><span>地点</span><input name="location" placeholder="选填"></label>
         <label class="row col"><span>路线描述</span><textarea name="route" rows="2" placeholder="选填，例如：龙山村上山，金顶下撤"></textarea></label>
         <label class="row"><span>天气</span><input name="weather" placeholder="选填，例如：多云 8–15℃"></label>
-      </div>
-
-      <div class="form-section" id="trip-cost-section">费用</div>
-      <div class="form-card" id="trip-cost-card">
-        <label class="row"><span>交通方式</span><input name="transport" placeholder="选填，例如：高铁+包车"></label>
-        <label class="row"><span>交通花费</span><input type="number" name="transportCost" min="0" step="0.01" inputmode="decimal" placeholder="0"></label>
-        <label class="row"><span>住宿方式</span><input name="lodging" placeholder="选填，例如：帐篷 / 客栈"></label>
-        <label class="row"><span>住宿花费</span><input type="number" name="lodgingCost" min="0" step="0.01" inputmode="decimal" placeholder="0"></label>
-        <label class="row"><span>其他花费</span><input type="number" name="otherCost" min="0" step="0.01" inputmode="decimal" placeholder="0"></label>
       </div>
 
       <div class="form-section" id="trip-template-sec">打包清单</div>
@@ -994,36 +984,6 @@
   </div>
 </div>
 
-<!-- ================= V2 迁移 ================= -->
-<div class="sheet" id="v2-migration-sheet">
-  <div class="sheet-panel sheet-mid">
-    <div class="sheet-head">
-      <button class="icon-btn" data-close>‹</button>
-      <strong>升级历史行程</strong>
-      <span style="width:44px"></span>
-    </div>
-    <div class="sheet-scroll">
-      <p class="form-tip" id="v2-migration-tip"></p>
-      <div class="form-section">迁移前备份</div>
-      <div id="v2-migration-backup"></div>
-      <div class="form-section">待迁移行程</div>
-      <div id="v2-migration-list"></div>
-      <div class="form-section">批量迁移</div>
-      <div id="v2-migration-batch"></div>
-      <div class="form-section">启用前审计</div>
-      <div id="v2-migration-audit"></div>
-      <div class="form-section">迁移预览</div>
-      <div class="expense-preview" id="v2-migration-preview"></div>
-      <div style="height:8px"></div>
-    </div>
-    <div class="dock">
-      <button type="button" class="btn-main ghost" id="v2-migration-backup-btn">导出迁移前备份</button>
-      <button type="button" class="btn-main ghost hidden" id="v2-migration-restore-btn">恢复迁移前备份</button>
-      <button type="button" class="btn-main" id="v2-migration-enable" disabled>完成并启用 V2</button>
-    </div>
-  </div>
-</div>
-
 <!-- ================= 删除行程 ================= -->
 <div class="sheet" id="trip-delete-sheet">
   <div class="sheet-panel sheet-mid">
@@ -1122,7 +1082,7 @@
 <script src="cloud.js?v=27"></script>
 <script src="icons.js?v=24"></script>
 <script src="icons3d.js?v=24"></script>
-<script src="app.js?v=59"></script>
+<script src="app.js?v=61"></script>
 <script>
 if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
   window.addEventListener('load', function () {

@@ -2142,61 +2142,6 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
 .import-err small{display:block;color:var(--sub);font-size:11px}
 .import-banner{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(132px + var(--safe-b,0px));z-index:72;width:calc(100% - 32px);max-width:528px;box-sizing:border-box;padding:11px 13px;border-radius:13px;background:#7a2e2e;color:#fff;font-size:12.5px;line-height:1.5;box-shadow:0 8px 24px rgba(0,0,0,.3)}
 .import-banner b{display:block;margin-bottom:2px}
-/* ================= 阶段5：V2 迁移冻结与审计 ================= */
-.migration-freeze{
-  position:fixed;left:50%;transform:translateX(-50%);
-  bottom:calc(132px + var(--safe-b,0px));z-index:55;
-  width:calc(100% - 32px);max-width:528px;box-sizing:border-box;
-  padding:11px 13px;border-radius:13px;
-  background:#7a4a12;color:#fff;font-size:12.5px;line-height:1.5;
-  box-shadow:0 8px 24px rgba(0,0,0,.3);
-}
-body.migration-frozen .app{pointer-events:none;user-select:none}
-body.migration-frozen .app::after{
-  content:'';position:fixed;inset:0;z-index:50;
-  background:rgba(20,12,4,.18);pointer-events:none;
-}
-.migration-freeze-main b{display:block;margin-bottom:2px}
-.migration-freeze-main small{display:block;opacity:.92}
-.migration-freeze-actions{display:flex;gap:8px;margin-top:9px}
-.migration-freeze-actions button{
-  flex:1;min-height:32px;padding:0 10px;border-radius:9px;
-  background:rgba(255,255,255,.16);color:#fff;font-size:12px;font-weight:700;
-}
-.migration-ack{
-  display:flex;align-items:flex-start;gap:8px;
-  margin:0 18px 14px;padding:10px 12px;
-  background:var(--card);border:1px solid var(--line);border-radius:10px;
-  font-size:12px;line-height:1.5;color:var(--text);
-}
-.migration-ack input{margin-top:1px;flex:none}
-.migration-hash-line{word-break:break-all}
-.migration-hash{
-  display:inline;font-size:10.5px;line-height:1.5;
-  color:var(--sub);background:rgba(0,0,0,.05);
-  padding:1px 4px;border-radius:4px;word-break:break-all;
-}
-.migration-danger{color:#b3261e}
-#v2-migration-batch-btn{margin:10px 18px 14px;width:calc(100% - 36px)}
-#v2-migration-enable:disabled,#v2-migration-batch-btn:disabled{opacity:.45;box-shadow:none;cursor:default}
-.migration-audit-grid{
-  display:grid;grid-template-columns:repeat(3,1fr);gap:8px;
-  padding:12px 18px 4px;
-}
-.migration-audit-stat{
-  background:var(--card);border:1px solid var(--line);border-radius:10px;
-  padding:8px 9px;min-width:0;
-}
-.migration-audit-stat b{display:block;font-size:17px;line-height:1.15;font-variant-numeric:tabular-nums}
-.migration-audit-stat span{display:block;margin-top:2px;font-size:10.5px;color:var(--sub)}
-.migration-audit-stat.danger b{color:#b3261e}
-.migration-audit-stat.warn b{color:#8a5a00}
-.migration-audit-list{padding:4px 18px 8px;font-size:11.5px;line-height:1.55;color:var(--sub)}
-.migration-audit-list b{display:block;margin-bottom:3px;color:var(--text);font-size:12px}
-.migration-audit-item{padding:2px 0}
-.migration-audit-item.block{color:#b3261e}
-.migration-audit-item.warn{color:#8a5a00}
-.migration-audit-more{color:var(--muted);font-size:11px;padding-top:2px}
 .confirm-tools{display:flex;flex-wrap:wrap;gap:7px;padding:12px 16px 4px}
 .confirm-tool{
   font-size:11px;font-weight:600;padding:6px 10px;border-radius:8px;

@@ -28,27 +28,6 @@
   var LS_DATA_MODEL = 'gearLedger.dataModelVersion';
   var DATA_MODEL_SUPPORTED = 2;
   var dataModelWarned = false;
-  var stage3V2WriteWarned = false;
-  /* 阶段3 M2：迁移完成标记只存本机，不进入六类业务数据，也不参与云同步。 */
-  var LS_V2_MIGRATION_DONE = 'gearLedger.v2MigrationDone';
-  var LS_V2_MIGRATION_LEDGER = 'gearLedger.v2MigrationLedger';
-  var LS_V2_MIGRATION_BACKUP = 'gearLedger.v2MigrationBackup';
-  var LS_V2_MIGRATION_ACTIVE = 'gearLedger.v2MigrationActive';
-  var LS_V2_MIGRATION_ACK = 'gearLedger.v2MigrationBackupAck';
-  var migrationFrozenWarned = false;
-  var V2_MIGRATION_DONE = (function () {
-    try { return localStorage.getItem(LS_V2_MIGRATION_DONE) === '1'; } catch (e) { return false; }
-  })();
-  var v2MigrationWriteActive = false;
-  var V2_MIGRATION_ACTIVE = (function () {
-    try { return localStorage.getItem(LS_V2_MIGRATION_ACTIVE) === '1'; } catch (e) { return false; }
-  })();
-  /* 阶段3 B1：真实 8765 不设置该全局，新建仍走 v1；隔离测试在 app.js 前注入 true。
-     M2：迁移完成标记也只在本机生效，另一台设备不会因为本机标记而提前启用 V2。 */
-  var STAGE3_V2_CREATE_BASE = glStage3CanCreateV2(
-    typeof window !== 'undefined' ? window.__GL_STAGE3_V2_CREATE__ : undefined
-  );
-  var STAGE3_V2_CREATE = STAGE3_V2_CREATE_BASE || V2_MIGRATION_DONE;
   /* OPT-06B：本地保存失败状态。savePending 用 sessionStorage，刷新后只提示一次；
      不写入业务数据，不参与同步。 */
   var LS_SAVE_PENDING = 'gearLedger.savePending';
@@ -142,7 +121,6 @@
   var EXPENSE_CATS = ['交通', '住宿', '餐饮', '其他'];
   var EXPENSE_SUBS = ['地铁', '公交', '高铁', '火车', '飞机', '自驾', '出租车', '网约车', '拼车', '过路费', '停车费', '其他'];
   var LS_TPL_SEED = 'gearLedger.tplSeeded';
-  var LS_TRIP_SEED = 'gearLedger.tripSeeded';
   /* 装备库分类：固定 8 类，界面不提供增删入口，不从 storage 读取 */
   var GEAR_CATS = ['背负', '穿着', '鞋袜', '睡眠', '饮食', '行进', '安全', '数码'];
   var GEAR_CAT_ICON = {
@@ -557,7 +535,7 @@
         }
       }
     }
-    if (baselineOk && !preserve && !v2MigrationWriteActive && !v2MigrationFreezeNeeded()) {
+    if (baselineOk && !preserve) {
       try { if (window.Cloud && Cloud.setLocalSaveBlocked) Cloud.setLocalSaveBlocked(false); } catch (x) {}
       if (window.Cloud && Cloud.enabled() && Cloud.isReady()) {
         Cloud.scheduleSync(DB);
@@ -574,51 +552,11 @@
   }
 
   function syncDataModelMarker() {
-    if (!STAGE3_V2_CREATE) return;
-    try {
-      if (glStage3HasV2(DB.trips)) {
-        localStorage.setItem(LS_DATA_MODEL, '2');
-      }
-    } catch (e) {}
-  }
-
-  function restoreDBFromPersisted() {
-    try {
-      var raw = localStorage.getItem(LS);
-      if (raw == null) return false;
-      var o = JSON.parse(raw);
-      if (!o || typeof o !== 'object') return false;
-      DB.items = Array.isArray(o.items) ? o.items : [];
-      DB.gear = Array.isArray(o.gear) ? o.gear : [];
-      DB.trips = Array.isArray(o.trips) ? o.trips : [];
-      DB.tripGear = Array.isArray(o.tripGear) ? o.tripGear : [];
-      DB.usage = Array.isArray(o.usage) ? o.usage : [];
-      DB.templates = Array.isArray(o.templates) ? o.templates : [];
-      usageCountCache = null;
-      usageRealCountCache = null;
-      return true;
-    } catch (e) { return false; }
+    try { localStorage.setItem(LS_DATA_MODEL, '2'); } catch (e) {}
   }
 
   function saveAll() {
     if (importRecoveryMode || importRecoveryUnsafe || importSyncHeld) return false;
-    /* 阶段5：迁移冻结期间，统一业务写入层拒绝持久化，并回滚未保存的内存修改 */
-    if (v2MigrationBusinessFrozen()) {
-      restoreDBFromPersisted();
-      if (!migrationFrozenWarned) {
-        migrationFrozenWarned = true;
-        try { toast('迁移进行中，保存已暂停；未保存的修改已撤销'); } catch (e) {}
-      }
-      return false;
-    }
-    /* 阶段3真实环境：本机一旦存在 v2 数据，整体禁止持久化，避免任何 v2 写入 */
-    if (!STAGE3_V2_CREATE && !v2MigrationWriteActive && glStage3HasV2(DB.trips)) {
-      if (!stage3V2WriteWarned) {
-        stage3V2WriteWarned = true;
-        try { toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作'); } catch (e) {}
-      }
-      return false;
-    }
     if (dataModelTooNew()) {
       if (!dataModelWarned) {
         dataModelWarned = true;
@@ -899,116 +837,6 @@
   }
   if (!importRecoveryMode && ensureTemplates()) { invalidateSyncBaseline('migration'); saveAll(); }
 
-  /* ---------- 示例行程（演示用，demo 不参与同步） ---------- */
-  /* 只在从没有生成过、且本机一条行程都没有时生成 6 条示例；
-     已经记过行程的用户不会被塞入假数据。想撤掉：删掉本段代码即可。 */
-  function seedTripPlans() {
-    var t = todayStr();
-    function mk(o) {
-      return {
-        id: o.id, name: o.name, type: o.type,
-        startDate: addDays(t, o.from), endDate: addDays(t, o.to),
-        location: o.location || '', route: o.route || '',
-        weather: o.weather || '', transport: o.transport || '',
-        transportCost: o.transportCost || 0,
-        lodging: o.lodging || '', lodgingCost: o.lodgingCost || 0,
-        otherCost: o.otherCost || 0, companions: o.companions || 0,
-        notes: '示例行程，可直接删除。' + (o.notes ? ' ' + o.notes : ''),
-        status: o.status, gear: o.gear || [], unused: o.unused || []
-      };
-    }
-    return [
-      mk({ id: 'tdemo_1', name: '徽杭古道三日穿越', type: '多日穿越', from: -74, to: -71,
-        location: '安徽绩溪', route: '鱼川 → 江南第一关 → 蓝天凹 → 浙基田',
-        weather: '多云 12℃', transport: '高铁 + 包车', transportCost: 320,
-        lodging: '农家客栈', lodgingCost: 180, otherCost: 60, companions: 3,
-        status: '已完成', notes: '第二天爬升最多，早点出发。',
-        gear: ['背包', '帐篷', '睡袋', '头灯', '徒步鞋', '冲锋衣', '袜子', '雨衣'],
-        unused: ['帐篷'] }),
-      mk({ id: 'tdemo_2', name: '天目山重装露营', type: '重装露营', from: -38, to: -37,
-        location: '浙江临安', route: '西天目山 → 大树王 → 营地过夜',
-        weather: '晴 8℃', transport: '自驾', transportCost: 260,
-        lodging: '营地费', lodgingCost: 80, otherCost: 120, companions: 2,
-        status: '已完成', notes: '夜里降到 0℃，睡袋够用。',
-        gear: ['背包', '帐篷', '睡袋', '头灯', '徒步鞋', '冲锋衣', '袜子', '羽绒服', '充电宝'] }),
-      mk({ id: 'tdemo_3', name: '莫干山冬季拉练', type: '重装露营', from: -1, to: 1,
-        location: '浙江湖州', route: '庾村 → 芦花荡 → 塔山营地',
-        weather: '小雨 6℃', transport: '自驾', transportCost: 180,
-        lodging: '营地费', lodgingCost: 60, otherCost: 90, companions: 2,
-        status: '进行中', notes: '',
-        gear: ['背包', '帐篷', '睡袋', '头灯', '徒步鞋', '冲锋衣', '羽绒服'] }),
-      mk({ id: 'tdemo_4', name: '西湖群山单日轻装', type: '轻装一日', from: 6, to: 6,
-        location: '浙江杭州', route: '九溪 → 十里琅珰 → 龙井',
-        weather: '晴 10℃', transport: '公交 + 步行', transportCost: 12,
-        otherCost: 40, companions: 1,
-        status: '计划中', notes: '',
-        gear: ['背包', '徒步鞋', '冲锋衣', '雨衣', '充电宝', '头灯'] }),
-      mk({ id: 'tdemo_5', name: '四姑娘山大峰', type: '雪山', from: 18, to: 21,
-        location: '四川小金', route: '日隆 → 大本营 → 冲顶 → 下撤',
-        weather: '晴 -5℃', transport: '包车', transportCost: 800,
-        lodging: '大本营通铺', lodgingCost: 300, otherCost: 1200, companions: 4,
-        status: '计划中', notes: '看天气定冲顶日。',
-        gear: ['背包', '羽绒服', '冲锋衣', '冰爪', '手套', '头灯', '登山杖', '速干衣', '睡袋'] }),
-      mk({ id: 'tdemo_6', name: '环湖骑行', type: '城市周边', from: -20, to: -20,
-        location: '浙江嘉兴', route: '南湖环线 40 公里',
-        weather: '阴 15℃', transport: '骑车', otherCost: 0, companions: 1,
-        status: '已取消', notes: '下雨改期。',
-        gear: ['背包', '充电宝', '雨衣'] })
-    ];
-  }
-
-  function ensureDemoTrips() {
-    if (importRecoveryMode) return false;
-    try { if (localStorage.getItem(LS_TRIP_SEED) === '1') return false; } catch (e) {}
-    try { localStorage.setItem(LS_TRIP_SEED, '1'); } catch (e) {}
-    if ((DB.trips || []).some(function (x) { return x && !x.deleted; })) return false;
-
-    var now = Date.now();
-    var added = 0;
-    seedTripPlans().forEach(function (p) {
-      DB.trips.push({
-        id: p.id, name: p.name, type: p.type,
-        startDate: p.startDate, endDate: p.endDate,
-        location: p.location, route: p.route, weather: p.weather,
-        transport: p.transport, transportCost: p.transportCost,
-        lodging: p.lodging, lodgingCost: p.lodgingCost, otherCost: p.otherCost,
-        companions: p.companions, notes: p.notes, status: p.status,
-        templateMisses: [], templateAdded: 0,
-        createdAt: now, updatedAt: now, deleted: false, demo: true
-      });
-      added++;
-      var seen = {};
-      (p.gear || []).forEach(function (name) {
-        var asset = templateResolveAsset({ name: name });
-        if (!asset || seen[asset.id]) return;
-        seen[asset.id] = true;
-        var done = p.status === '已完成';
-        var used = done && (p.unused || []).indexOf(name) < 0;
-        DB.tripGear.push({
-          id: 'tg_' + p.id + '_' + asset.id,
-          tripId: p.id, assetId: asset.id, assetName: asset.name,
-          source: '手动添加', planned: true,
-          actualCarry: done ? true : null,
-          actualUse: done ? used : null,
-          useIncrement: 1, notes: '', updatedAt: now, deleted: false, demo: true
-        });
-        if (used) {
-          DB.usage.push({
-            id: 'ud_' + p.id + '_' + asset.id,
-            assetId: asset.id, assetName: asset.name, tripId: p.id,
-            date: p.endDate, count: 1, source: '行程生成',
-            notes: '', updatedAt: now, deleted: false, demo: true
-          });
-        }
-      });
-    });
-    if (added) saveAll();
-    return added > 0;
-  }
-  if (!importRecoveryMode) {
-    try { ensureDemoTrips(); } catch (e) { /* 示例数据失败不影响主流程 */ }
-  }
-
   /* ---------- 旧数据迁移：baseCount / useLog → 使用记录 ---------- */
   function normalizeUsageRecord(u) {
     if (!u || typeof u !== 'object') return null;
@@ -1035,19 +863,15 @@
     if (!Array.isArray(db.usage)) db.usage = [];
     if (!Array.isArray(db.templates)) db.templates = [];
     /* 未知模型行程保持原样；真实环境 v2 数据只读，不归一化、不降级 */
-    var stage3V2Writes = STAGE3_V2_CREATE;
     var stage3UnknownTripIds = {};
-    var stage3V2TripIds = {};
     (db.trips || []).forEach(function (t) {
       if (!t) return;
       var m = glStage3TripModel(t.costModel);
       if (m === 99) stage3UnknownTripIds[t.id] = 1;
-      if (m === 2) stage3V2TripIds[t.id] = 1;
     });
     var byId = {};
     db.usage = (db.usage || []).map(function (u) {
       if (u && u.tripId && stage3UnknownTripIds[u.tripId]) return u;
-      if (!stage3V2Writes && u && u.tripId && stage3V2TripIds[u.tripId]) return u;
       var n = normalizeUsageRecord(u);
       if (n) byId[n.id] = n;
       return n;
@@ -1094,7 +918,6 @@
 
     (db.tripGear || []).forEach(function (g) {
       if (g && stage3UnknownTripIds[g.tripId]) return;
-      if (!stage3V2Writes && g && stage3V2TripIds[g.tripId]) return;
       if (!g.id) g.id = uid();
       g.tripId = g.tripId || '';
       g.assetId = g.assetId || '';
@@ -1110,7 +933,6 @@
     });
     (db.trips || []).forEach(function (t) {
       if (t && glStage3TripModel(t.costModel) === 99) return;
-      if (!stage3V2Writes && t && glStage3TripModel(t.costModel) === 2) return;
       if (!t.id) t.id = uid();
       t.name = t.name || '未命名行程';
       t.startDate = t.startDate || todayStr();
@@ -1118,13 +940,10 @@
       t.type = TRIP_TYPES.indexOf(t.type) >= 0 ? t.type : '轻装一日';
       t.status = TRIP_STATUSES.indexOf(t.status) >= 0 ? t.status : '计划中';
       t.companions = Math.max(0, Number(t.companions) || 0);
-      t.transportCost = Number(t.transportCost) || 0;
-      t.lodgingCost = Number(t.lodgingCost) || 0;
-      t.otherCost = Number(t.otherCost) || 0;
       t.createdAt = Number(t.createdAt) || now;
       t.updatedAt = Number(t.updatedAt) || now;
       t.deleted = !!t.deleted;
-      /* 阶段2：只对 costModel===2 的行程做结构归一；v1 不补任何 v2 字段 */
+      /* 只对 V2 行程做结构归一 */
       if (t.costModel === 2) {
         var v2t = glV2NormalizeTrip(t, { uid: uid, now: now });
         if (v2t.changed) changed = true;
@@ -1132,13 +951,10 @@
     });
     /* 阶段2：v2 行程装备的承担方式默认值 */
     var v2TripMap = {};
-    if (stage3V2Writes) {
-      (db.trips || []).forEach(function (t) {
-        if (t && t.costModel === 2) v2TripMap[t.id] = t;
-      });
-    }
+    (db.trips || []).forEach(function (t) {
+      if (t && t.costModel === 2) v2TripMap[t.id] = t;
+    });
     (db.tripGear || []).forEach(function (g) {
-      if (!stage3V2Writes) return;
       var vt = g && v2TripMap[g.tripId];
       if (!vt) return;
       var v2g = glV2NormalizeGear(g, vt.members, { uid: uid, now: now });
@@ -1149,7 +965,6 @@
     var tgSeen = {};
     (db.tripGear || []).forEach(function (g) {
       if (g && stage3UnknownTripIds[g.tripId]) return;
-      if (!stage3V2Writes && g && stage3V2TripIds[g.tripId]) return;
       if (g.deleted || !g.tripId || !g.assetId) return;
       var key = g.tripId + '|' + g.assetId;
       var old = tgSeen[key];
@@ -1164,7 +979,6 @@
     var usageSeen = {};
     (db.usage || []).forEach(function (u) {
       if (u && u.tripId && stage3UnknownTripIds[u.tripId]) return;
-      if (!stage3V2Writes && u && u.tripId && stage3V2TripIds[u.tripId]) return;
       if (u.deleted || !u.tripId || !u.assetId) return;
       var key = u.assetId + '|' + u.tripId;
       var old = usageSeen[key];
@@ -1336,11 +1150,6 @@
     tripStatus: '全部',
     tripId: null,
     tripEditingId: null,
-    v2MigrationBasis: {},
-    v2MigrationPreview: null,
-    v2MigrationBatchRunning: false,
-    v2MigrationBatchDone: 0,
-    v2MigrationBatchTotal: 0,
     tripExpenseEditingId: null,
     tripExpenseDraft: null,
     tripGearCostEditingId: null,
@@ -2812,7 +2621,7 @@
   /* GL_TRIP_V2_END */
 
   /* =========================================================
-     GL_STAGE3_CORE —— 阶段3 B1 门禁/模型路由/新建v2 纯辅助
+     GL_STAGE3_CORE —— 模型路由/新建 V2 纯辅助（保留供回归测试）
      不读 DB / DOM；只做严格布尔判断、模型分类和初始对象构建。
      ========================================================= */
   /* GL_STAGE3_CORE_BEGIN */
@@ -2847,7 +2656,7 @@
     return false;
   }
 
-  /* 备份中任何 v2 痕迹都算 v2；dataModel=2 本身不算（当前 v1-only 导出也带 dataModel:2） */
+  /* 纯辅助：备份中任何 V2 痕迹都算 V2；dataModel=2 本身不算 */
   function glStage3BackupHasV2(data) {
     if (!data || typeof data !== 'object') return false;
     if (glStage3HasV2(data.trips)) return true;
@@ -2884,11 +2693,6 @@
       location: o.location || '',
       route: o.route || '',
       weather: o.weather || '',
-      transport: '',
-      transportCost: 0,
-      lodging: '',
-      lodgingCost: 0,
-      otherCost: 0,
       companions: 1,
       costModel: 2,
       members: [{ id: uid(), name: '我', self: true }],
@@ -2913,805 +2717,6 @@
     module.exports.GL_STAGE3_CORE = GL_STAGE3_CORE;
   }
   /* GL_STAGE3_CORE_END */
-
-  /* =========================================================
-     M2：V1→V2 迁移（只在本机迁移会话内写；不进入云同步）
-     ========================================================= */
-  function v2MigrationReadJson(key, fallback) {
-    try {
-      var raw = localStorage.getItem(key);
-      return raw == null ? fallback : JSON.parse(raw);
-    } catch (e) { return fallback; }
-  }
-
-  function v2MigrationWriteJson(key, obj) {
-    try {
-      localStorage.setItem(key, JSON.stringify(obj));
-      return true;
-    } catch (e) { return false; }
-  }
-
-  function v2MigrationSha256(text) {
-    return new Promise(function (resolve) {
-      try {
-        if (!window.crypto || !window.crypto.subtle || typeof window.TextEncoder !== 'function') {
-          resolve(null);
-          return;
-        }
-        window.crypto.subtle.digest('SHA-256', new window.TextEncoder().encode(String(text))).then(function (buf) {
-          var bytes = new Uint8Array(buf);
-          var out = '';
-          for (var i = 0; i < bytes.length; i++) out += ('0' + bytes[i].toString(16)).slice(-2);
-          resolve(out);
-        }).catch(function () { resolve(null); });
-      } catch (e) { resolve(null); }
-    });
-  }
-
-  function v2MigrationBackupConfirmed() {
-    var b = v2MigrationBackupInfo();
-    if (!b || !b.sha256) return false;
-    try { return localStorage.getItem(LS_V2_MIGRATION_ACK) === b.sha256; } catch (e) { return false; }
-  }
-
-  function v2MigrationSetBackupAck(on) {
-    var b = v2MigrationBackupInfo();
-    if (!b || !b.sha256) return false;
-    try {
-      if (on) {
-        localStorage.setItem(LS_V2_MIGRATION_ACK, b.sha256);
-        return localStorage.getItem(LS_V2_MIGRATION_ACK) === b.sha256;
-      }
-      localStorage.removeItem(LS_V2_MIGRATION_ACK);
-      return true;
-    } catch (e) { return false; }
-  }
-
-  function v2MigrationClearBackupAck() {
-    try { localStorage.removeItem(LS_V2_MIGRATION_ACK); } catch (e) {}
-  }
-
-  function v2MigrationLedger() {
-    var o = v2MigrationReadJson(LS_V2_MIGRATION_LEDGER, null);
-    if (!o || typeof o !== 'object' || o.v !== 1 || !o.entries || typeof o.entries !== 'object') {
-      return { v: 1, entries: {} };
-    }
-    return o;
-  }
-
-  function v2MigrationRecord(tripId, entry) {
-    var l = v2MigrationLedger();
-    l.entries[String(tripId)] = entry;
-    v2MigrationWriteJson(LS_V2_MIGRATION_LEDGER, l);
-  }
-
-  function v2MigrationBackupInfo() {
-    var o = v2MigrationReadJson(LS_V2_MIGRATION_BACKUP, null);
-    if (!o || (o.v !== 1 && o.v !== 2) || !Array.isArray(o.trips) || !Array.isArray(o.tripGear) ||
-        !Array.isArray(o.usage)) return null;
-    return o;
-  }
-
-  function v2MigrationHasProgress() {
-    var l = v2MigrationLedger();
-    return Object.keys(l.entries).length > 0 || V2_MIGRATION_DONE;
-  }
-
-  function setV2MigrationActive(on) {
-    V2_MIGRATION_ACTIVE = !!on;
-    try {
-      if (on) localStorage.setItem(LS_V2_MIGRATION_ACTIVE, '1');
-      else localStorage.removeItem(LS_V2_MIGRATION_ACTIVE);
-    } catch (e) {}
-  }
-
-  function v2MigrationSaveBackup(done) {
-    done = typeof done === 'function' ? done : function () {};
-    if (v2MigrationHasProgress()) {
-      toast('已开始迁移，不能覆盖初始备份');
-      done(false);
-      return false;
-    }
-    var text;
-    try {
-      text = exportBackup();
-    } catch (e) {
-      toast('备份导出失败，未开始迁移');
-      done(false);
-      return false;
-    }
-    var snap = {
-      v: 2,
-      at: Date.now(),
-      sha256: '',
-      bytes: String(text || '').length,
-      trips: glV2Clone(DB.trips || []),
-      tripGear: glV2Clone(DB.tripGear || []),
-      usage: glV2Clone(DB.usage || []),
-      dataModelVersion: (function () {
-        try { return localStorage.getItem(LS_DATA_MODEL); } catch (e) { return null; }
-      })()
-    };
-    v2MigrationSha256(text).then(function (hash) {
-      if (!hash) {
-        toast('备份 SHA-256 计算失败，未开始迁移');
-        done(false);
-        return;
-      }
-      snap.sha256 = hash;
-      var raw = JSON.stringify(snap);
-      try {
-        localStorage.setItem(LS_V2_MIGRATION_BACKUP, raw);
-        if (localStorage.getItem(LS_V2_MIGRATION_BACKUP) !== raw) throw new Error('readback');
-      } catch (e) {
-        toast('迁移前备份写入失败，未开始迁移');
-        done(false);
-        return;
-      }
-      v2MigrationClearBackupAck();
-      toast('已导出备份，SHA-256：' + hash.slice(0, 12) + '…；请确认已保存');
-      done(true);
-    });
-    return true;
-  }
-
-  function v2MigrationRestoreBackup() {
-    var b = v2MigrationBackupInfo();
-    if (!b) { toast('没有可恢复的迁移前备份'); return false; }
-    if (!window.confirm('恢复迁移前备份会撤销本机全部迁移结果，确认继续？')) return false;
-    var oldDB = DB;
-    var oldGate = STAGE3_V2_CREATE;
-    var oldDone = V2_MIGRATION_DONE;
-    var oldMarker = (function () {
-      try { return localStorage.getItem(LS_V2_MIGRATION_DONE); } catch (e) { return null; }
-    })();
-    DB.trips = glV2Clone(b.trips);
-    DB.tripGear = glV2Clone(b.tripGear);
-    DB.usage = glV2Clone(b.usage);
-    V2_MIGRATION_DONE = false;
-    STAGE3_V2_CREATE = STAGE3_V2_CREATE_BASE || glStage3HasV2(DB.trips);
-    try {
-      if (b.dataModelVersion == null) localStorage.removeItem(LS_DATA_MODEL);
-      else localStorage.setItem(LS_DATA_MODEL, String(b.dataModelVersion));
-      localStorage.removeItem(LS_V2_MIGRATION_DONE);
-    } catch (e) {}
-    var ok = false;
-    v2MigrationWriteActive = true;
-    try { ok = saveAll(); }
-    finally { v2MigrationWriteActive = false; }
-    if (!ok) {
-      DB = oldDB;
-      STAGE3_V2_CREATE = oldGate;
-      V2_MIGRATION_DONE = oldDone;
-      try {
-        if (oldMarker == null) localStorage.removeItem(LS_V2_MIGRATION_DONE);
-        else localStorage.setItem(LS_V2_MIGRATION_DONE, oldMarker);
-      } catch (e) {}
-      toast('恢复失败，已保持当前数据');
-      return false;
-    }
-    try { localStorage.removeItem(LS_V2_MIGRATION_LEDGER); } catch (e) {}
-    v2MigrationClearBackupAck();
-    var restoreInv = invalidateSyncBaseline('migration');
-    if (restoreInv === 'failed') {
-      toast('已恢复数据，但同步基线失效失败；同步保持暂停');
-    } else {
-      setV2MigrationActive(false);
-    }
-    state.v2MigrationPreview = null;
-    state.v2MigrationBasis = {};
-    state.v2MigrationBatchRunning = false;
-    state.v2MigrationBatchDone = 0;
-    state.v2MigrationBatchTotal = 0;
-    renderTrips();
-    renderStats();
-    renderMine();
-    if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
-    renderV2MigrationSheet();
-    v2MigrationUpdateFreezeBanner();
-    toast('已恢复迁移前备份');
-    return true;
-  }
-
-  function v2MigrationMembers(trip, basis) {
-    var comp = Math.max(0, Math.floor(Number(trip.companions) || 0));
-    var total = basis === 'excludingSelf' ? Math.max(1, comp + 1) : Math.max(1, comp);
-    var out = [{ id: 'm_' + trip.id + '_self', name: '我', self: true }];
-    for (var i = 1; i < total; i++) {
-      out.push({ id: 'm_' + trip.id + '_' + i, name: '同行者' + i });
-    }
-    return out;
-  }
-
-  function v2MigrationLegacyExpenses(trip, members, now, addIssue) {
-    var out = [];
-    var ids = members.map(function (m) { return m.id; });
-    function add(field, title, cat) {
-      var raw = trip[field];
-      if (raw == null || raw === '' || Number(raw) === 0) return;
-      var cents = glYuanToCents(raw);
-      if (cents == null) {
-        addIssue('block', title + '金额无法转换为有效金额');
-        return;
-      }
-      out.push({
-        id: 'e_legacy_' + trip.id + '_' + field,
-        title: title,
-        cat: cat,
-        sub: '',
-        amountCents: cents,
-        payerId: '',
-        mode: 'sharedMembers',
-        participantIds: ids.slice(),
-        source: 'legacy',
-        estimated: true,
-        estimateNote: '由旧版汇总按人数估算',
-        notes: '由旧版汇总转换，非历史实际付款记录',
-        createdAt: now,
-        updatedAt: now,
-        deleted: false
-      });
-    }
-    add('transportCost', '交通（旧数据估算）', '交通');
-    add('lodgingCost', '住宿（旧数据估算）', '住宿');
-    add('otherCost', '其他（旧数据估算）', '其他');
-    return out;
-  }
-
-  function v2MigrationBuildPlan(trip, basis, now) {
-    now = now || Date.now();
-    var issues = [];
-    function addIssue(level, text) { issues.push({ level: level, text: text }); }
-    if (!trip || !v2MigrationIsEligible(trip)) {
-      return { ok: false, tripId: trip && trip.id, issues: [{ level: 'block', text: '不是可迁移的真实 V1 行程' }] };
-    }
-    if (basis !== 'includingSelf' && basis !== 'excludingSelf') {
-      addIssue('block', '请先选择同行人数是否包含自己');
-    }
-    if (Array.isArray(trip.members) && trip.members.length) addIssue('block', 'V1 记录已含成员字段，结构不明确');
-    if (Array.isArray(trip.expenses) && trip.expenses.length) addIssue('block', 'V1 记录已含费用数组，结构不明确');
-    var members = v2MigrationMembers(trip, basis === 'excludingSelf' ? 'excludingSelf' : 'includingSelf');
-    var expenses = v2MigrationLegacyExpenses(trip, members, now, addIssue);
-    var gearList = tripGearOf(trip.id);
-    var seenAssets = Object.create(null);
-    gearList.forEach(function (g) {
-      if (g.deleted) return;
-      if (seenAssets[g.assetId]) addIssue('block', '同一资产有多条行程装备：' + (g.assetName || g.assetId));
-      seenAssets[g.assetId] = true;
-      if (!assetById(g.assetId)) addIssue('warn', '装备资产不存在：' + (g.assetName || g.assetId));
-    });
-    var activeUsage = usageForTrip(trip.id);
-    var usagePairs = Object.create(null);
-    var usageAssetIds = Object.create(null);
-    activeUsage.forEach(function (u) {
-      var k = String(u.assetId || '');
-      if (usagePairs[k]) addIssue('block', '同一资产有多条有效使用记录：' + k);
-      usagePairs[k] = true;
-      usageAssetIds[k] = true;
-    });
-    var selfId = members[0].id;
-    var gears = gearList.map(function (g) {
-      var out = glV2Clone(g);
-      out.costMode = 'personal';
-      out.ownerId = selfId;
-      out.shareIds = [];
-      var inc = Math.max(1, Math.floor(Number(g.useIncrement) || 1));
-      if (trip.status === '已完成' && g.actualUse === true) {
-        var hasUsage = !!usageAssetIds[String(g.assetId || '')];
-        if (!hasUsage) addIssue('warn', '装备缺少使用记录（usage）：' + (g.assetName || g.assetId));
-        var unit = v2ResolveUnitCents(g.assetId, DB.usage);
-        out.costSnapshotUseCount = inc;
-        out.costSnapshotAt = now;
-        out.costSnapshotSource = 'upgrade';
-        out.costSnapshotEstimated = true;
-        if (unit == null) {
-          out.costSnapshotCents = null;
-          out.costSnapshotUnitCents = null;
-          if (hasUsage) addIssue('warn', '装备缺少可用单次成本：' + (g.assetName || g.assetId));
-        } else {
-          var snap = glV2SnapshotFromUnit(unit, inc);
-          if (snap == null) {
-            addIssue('block', '装备快照金额超出可记录范围：' + (g.assetName || g.assetId));
-          } else {
-            out.costSnapshotCents = snap;
-            out.costSnapshotUnitCents = unit;
-          }
-        }
-      } else {
-        out.costSnapshotCents = null;
-        out.costSnapshotUnitCents = null;
-        out.costSnapshotUseCount = null;
-        out.costSnapshotAt = null;
-        out.costSnapshotSource = null;
-        out.costSnapshotEstimated = false;
-      }
-      return out;
-    });
-    var nextTrip = glV2Clone(trip);
-    nextTrip.costModel = 2;
-    nextTrip.members = members;
-    nextTrip.expenses = expenses;
-    nextTrip.memberBasis = basis;
-    nextTrip.companions = members.length;
-    nextTrip.updatedAt = now;
-    var oldCost = tripCost(trip);
-    var newCost = glV2Compute(nextTrip, gears, {});
-    return {
-      ok: issues.filter(function (x) { return x.level === 'block'; }).length === 0,
-      tripId: trip.id,
-      basis: basis,
-      issues: issues,
-      trip: nextTrip,
-      gears: gears,
-      members: members,
-      expenses: expenses,
-      oldTotal: oldCost && oldCost.total != null ? oldCost.total : null,
-      newTotal: newCost && newCost.total != null ? newCost.total : null
-    };
-  }
-
-  function v2MigrationIsEligible(t) {
-    return !!(t && !t.deleted && !t.demo && glStage3TripModel(t.costModel) === 1);
-  }
-
-  function v2MigrationCandidates() {
-    return (DB.trips || []).filter(v2MigrationIsEligible);
-  }
-
-  function v2MigrationLegacyLocked(t) {
-    return !!(V2_MIGRATION_DONE && t && glStage3TripModel(t.costModel) === 1);
-  }
-
-  function v2MigrationBlockLegacy(t) {
-    if (!v2MigrationLegacyLocked(t)) return false;
-    toast('历史 V1 行程已只读；请先迁移后再编辑');
-    return true;
-  }
-
-  function v2MigrationApply(tripId, basis, opts) {
-    opts = opts || {};
-    var t = (DB.trips || []).filter(function (x) { return x && x.id === tripId && !x.deleted; })[0];
-    if (!t) { toast('行程不存在'); return false; }
-    if (glStage3TripModel(t.costModel) === 2) { toast('这条行程已经是 V2'); return false; }
-    if (!v2MigrationBackupInfo()) { toast('请先导出迁移前备份'); return false; }
-    if (!v2MigrationBackupConfirmed()) { toast('请先确认已保存备份文件'); return false; }
-    var plan = v2MigrationBuildPlan(t, basis, Date.now());
-    if (!plan.ok) {
-      var block = plan.issues.filter(function (x) { return x.level === 'block'; })[0];
-      toast(block ? block.text : '迁移计划存在阻塞');
-      return false;
-    }
-    if (!opts.batch && !window.confirm('确认把「' + t.name + '」升级为 V2？\n旧汇总会转为带“旧数据估算”标记的费用；历史原始字段会保留。')) return false;
-    var ok = false;
-    v2MigrationWriteActive = true;
-    try {
-      ok = v2CommitChange(function (next) {
-        var idx = -1;
-        for (var i = 0; i < (next.trips || []).length; i++) {
-          if (next.trips[i] && next.trips[i].id === tripId) { idx = i; break; }
-        }
-        if (idx < 0) throw new Error('行程不存在');
-        next.trips[idx] = glV2Clone(plan.trip);
-        var byId = Object.create(null);
-        plan.gears.forEach(function (g) { byId[g.id] = glV2Clone(g); });
-        (next.tripGear || []).forEach(function (g) {
-          if (g && byId[g.id]) {
-            var copy = byId[g.id];
-            Object.keys(copy).forEach(function (k) { g[k] = copy[k]; });
-            delete byId[g.id];
-          }
-        });
-        Object.keys(byId).forEach(function (id) { next.tripGear.push(byId[id]); });
-      });
-    } finally {
-      v2MigrationWriteActive = false;
-    }
-    if (!ok) {
-      v2MigrationRecord(tripId, { at: Date.now(), basis: basis, status: 'failed', message: '原子提交失败' });
-      if (!opts.noRender) renderV2MigrationSheet();
-      return false;
-    }
-    setV2MigrationActive(true);
-    v2MigrationRecord(tripId, {
-      at: Date.now(), basis: basis, status: 'done',
-      oldTotal: plan.oldTotal, newTotal: plan.newTotal
-    });
-    state.v2MigrationPreview = null;
-    if (!opts.noRender) {
-      renderTrips();
-      renderStats();
-      renderMine();
-      if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
-      renderV2MigrationSheet();
-      toast('已迁移：' + t.name);
-    }
-    v2MigrationUpdateFreezeBanner();
-    return true;
-  }
-
-  function v2MigrationAudit() {
-    var all = DB.trips || [];
-    var candidates = v2MigrationCandidates();
-    var audit = {
-      candidates: candidates.length,
-      selected: 0,
-      missingBasis: 0,
-      v2: 0,
-      demo: 0,
-      deleted: 0,
-      unknown: [],
-      blocked: [],
-      warnings: [],
-      failed: [],
-      done: 0
-    };
-    all.forEach(function (t) {
-      if (!t) return;
-      if (t.deleted) { audit.deleted++; return; }
-      if (t.demo) { audit.demo++; return; }
-      var m = glStage3TripModel(t.costModel);
-      if (m === 2) audit.v2++;
-      if (m === 99) audit.unknown.push({ id: t.id, name: t.name || '未命名行程' });
-    });
-    candidates.forEach(function (t) {
-      var basis = state.v2MigrationBasis[t.id] || '';
-      if (!basis) { audit.missingBasis++; return; }
-      audit.selected++;
-      var plan = v2MigrationBuildPlan(t, basis, Date.now());
-      (plan.issues || []).forEach(function (x) {
-        var item = { id: t.id, name: t.name || '未命名行程', text: x.text };
-        if (x.level === 'block') audit.blocked.push(item);
-        else audit.warnings.push(item);
-      });
-    });
-    var l = v2MigrationLedger();
-    Object.keys(l.entries).forEach(function (id) {
-      var e = l.entries[id];
-      if (e && e.status === 'failed') audit.failed.push({ id: id, message: e.message || '迁移失败' });
-      if (e && e.status === 'done') audit.done++;
-    });
-    return audit;
-  }
-
-  function v2MigrationAuditHtml(a) {
-    function stat(label, value, cls) {
-      return '<div class="migration-audit-stat' + (cls ? ' ' + cls : '') + '"><b>' + value + '</b><span>' + esc(label) + '</span></div>';
-    }
-    function issueList(title, items, cls) {
-      if (!items.length) return '';
-      var out = items.slice(0, 8).map(function (x) {
-        return '<div class="migration-audit-item' + (cls ? ' ' + cls : '') + '">' +
-          esc(x.name || x.id) + '：' + esc(x.text || x.message || '') + '</div>';
-      }).join('');
-      if (items.length > 8) out += '<div class="migration-audit-more">还有 ' + (items.length - 8) + ' 项</div>';
-      return '<div class="migration-audit-list"><b>' + esc(title) + '</b>' + out + '</div>';
-    }
-    var unknownNames = a.unknown.slice(0, 8).map(function (x) { return esc(x.name); }).join('、');
-    if (a.unknown.length > 8) unknownNames += ' 等 ' + a.unknown.length + ' 条';
-    return '<div class="form-card">' +
-      '<div class="migration-audit-grid">' +
-        stat('待迁移', a.candidates) +
-        stat('已选口径', a.selected) +
-        stat('未选口径', a.missingBasis, a.missingBasis ? 'danger' : '') +
-        stat('已迁移', a.done) +
-        stat('失败台账', a.failed.length, a.failed.length ? 'danger' : '') +
-        stat('未知模型', a.unknown.length, a.unknown.length ? 'warn' : '') +
-      '</div>' +
-      (a.missingBasis ? '<p class="form-tip migration-danger">还有 ' + a.missingBasis + ' 条未选人数口径；未选不能批量或启用。</p>' : '') +
-      issueList('阻塞项', a.blocked, 'block') +
-      issueList('警告项', a.warnings, 'warn') +
-      issueList('失败台账', a.failed, 'block') +
-      (unknownNames ? '<p class="form-tip">未知模型（只读，不迁移）：' + unknownNames + '</p>' : '') +
-      (a.candidates === 0 && !a.failed.length && !a.missingBasis ? '<p class="form-tip">没有待迁移的真实 V1；确认备份后可启用。</p>' : '') +
-      '</div>';
-  }
-
-  function v2MigrationFreezeNeeded() {
-    if (V2_MIGRATION_DONE && STAGE3_V2_CREATE) return false;
-    return !!(V2_MIGRATION_ACTIVE || (!STAGE3_V2_CREATE && glStage3HasV2(DB.trips)));
-  }
-
-  function v2MigrationBusinessFrozen() {
-    if (v2MigrationWriteActive) return false;
-    return v2MigrationFreezeNeeded();
-  }
-
-  function v2MigrationBlockBusinessWrite() {
-    if (!v2MigrationBusinessFrozen()) return false;
-    toast('迁移进行中，保存已暂停；请先继续迁移或恢复备份');
-    return true;
-  }
-
-  function v2MigrationUpdateFreezeBanner() {
-    var el = $('#v2-migration-freeze');
-    if (!v2MigrationFreezeNeeded()) {
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-      document.body.classList.remove('migration-frozen');
-      migrationFrozenWarned = false;
-      return;
-    }
-    document.body.classList.add('migration-frozen');
-    if (!el) {
-      el = document.createElement('div');
-      el.id = 'v2-migration-freeze';
-      el.className = 'migration-freeze';
-      el.setAttribute('role', 'alert');
-      document.body.appendChild(el);
-    }
-    var active = V2_MIGRATION_ACTIVE;
-    el.innerHTML = '<div class="migration-freeze-main"><b>' +
-      (active ? '迁移进行中 · 保存和同步已暂停' : '存在未启用的 V2 数据 · 保存和同步已暂停') +
-      '</b><small>为保护数据，迁移完成前不能新增或编辑；可继续迁移或恢复备份。</small></div>' +
-      '<div class="migration-freeze-actions">' +
-        '<button type="button" data-migration-freeze="continue">继续迁移</button>' +
-        '<button type="button" data-migration-freeze="restore">恢复备份</button>' +
-      '</div>';
-  }
-
-  function v2MigrationBatchRun() {
-    if (state.v2MigrationBatchRunning) return false;
-    var candidates = v2MigrationCandidates();
-    if (!candidates.length) { toast('没有待迁移行程'); return false; }
-    if (!v2MigrationBackupConfirmed()) { toast('请先导出并确认已保存备份'); return false; }
-    var audit = v2MigrationAudit();
-    if (audit.missingBasis) {
-      toast('还有 ' + audit.missingBasis + ' 条未选人数口径');
-      return false;
-    }
-    if (audit.blocked.length) {
-      toast('有 ' + audit.blocked.length + ' 个阻塞项，先处理后再批量');
-      return false;
-    }
-    var jobs = [];
-    for (var i = 0; i < candidates.length; i++) {
-      var t = candidates[i];
-      var basis = state.v2MigrationBasis[t.id];
-      var plan = v2MigrationBuildPlan(t, basis, Date.now());
-      if (!plan.ok) {
-        var block = plan.issues.filter(function (x) { return x.level === 'block'; })[0];
-        toast('「' + t.name + '」' + (block ? block.text : '存在阻塞'));
-        return false;
-      }
-      jobs.push({ id: t.id, basis: basis });
-    }
-    if (!window.confirm('将按已选口径依次迁移 ' + jobs.length + ' 条行程。\n每条仍单独原子提交；遇到失败会停止。继续？')) return false;
-    state.v2MigrationBatchRunning = true;
-    state.v2MigrationBatchDone = 0;
-    state.v2MigrationBatchTotal = jobs.length;
-    renderV2MigrationSheet();
-    var idx = 0;
-    var okCount = 0;
-    function finish(msg) {
-      state.v2MigrationBatchRunning = false;
-      state.v2MigrationBatchDone = okCount;
-      renderTrips();
-      renderStats();
-      renderMine();
-      if ($('#trip-sheet') && $('#trip-sheet').classList.contains('open')) renderTripDetail();
-      renderV2MigrationSheet();
-      v2MigrationUpdateFreezeBanner();
-      toast(msg);
-    }
-    function step() {
-      if (idx >= jobs.length) {
-        finish('批量迁移完成：成功 ' + okCount + ' 条');
-        return;
-      }
-      var job = jobs[idx++];
-      var ok = v2MigrationApply(job.id, job.basis, { batch: true, noRender: true });
-      if (!ok) {
-        finish('批量迁移停止：成功 ' + okCount + ' 条，当前条失败/阻塞');
-        return;
-      }
-      okCount++;
-      state.v2MigrationBatchDone = okCount;
-      renderV2MigrationSheet();
-      setTimeout(step, 0);
-    }
-    setTimeout(step, 0);
-    return true;
-  }
-
-  function v2MigrationCanEnable() {
-    var audit = v2MigrationAudit();
-    var b = v2MigrationBackupInfo();
-    return audit.candidates === 0 &&
-      audit.missingBasis === 0 &&
-      audit.blocked.length === 0 &&
-      audit.failed.length === 0 &&
-      !!b && !!b.sha256 && v2MigrationBackupConfirmed();
-  }
-
-  function v2MigrationEnable() {
-    var audit = v2MigrationAudit();
-    if (!v2MigrationBackupInfo() || !v2MigrationBackupConfirmed()) {
-      toast('请先导出并确认已保存备份');
-      return false;
-    }
-    if (!v2MigrationCanEnable()) {
-      if (audit.candidates) toast('还有 ' + audit.candidates + ' 条 V1 未迁移');
-      else if (audit.failed.length) toast('还有 ' + audit.failed.length + ' 条失败台账未处理');
-      else if (audit.blocked.length) toast('还有 ' + audit.blocked.length + ' 个阻塞项未处理');
-      else toast('迁移前审计未通过');
-      return false;
-    }
-    var msg = '确认所有合法 V1 已迁移并核对完成？\n' +
-      '待迁移：' + audit.candidates + ' 条；失败台账：' + audit.failed.length + ' 条；未知模型：' + audit.unknown.length + ' 条（保留只读）。\n' +
-      '启用后新行程默认 V2，V1 只读。';
-    if (!window.confirm(msg)) return false;
-    if (invalidateSyncBaseline('migration') === 'failed') {
-      toast('同步基线失效失败，未启用 V2');
-      return false;
-    }
-    var oldGate = STAGE3_V2_CREATE;
-    var oldDone = V2_MIGRATION_DONE;
-    try {
-      localStorage.setItem(LS_V2_MIGRATION_DONE, '1');
-      localStorage.setItem(LS_DATA_MODEL, '2');
-    } catch (e) {
-      toast('启用标记写入失败');
-      return false;
-    }
-    V2_MIGRATION_DONE = true;
-    setV2MigrationActive(false);
-    STAGE3_V2_CREATE = true;
-    if (!saveAll()) {
-      V2_MIGRATION_DONE = oldDone;
-      STAGE3_V2_CREATE = oldGate;
-      try { localStorage.removeItem(LS_V2_MIGRATION_DONE); } catch (e) {}
-      toast('启用保存失败，已保持原状态');
-      return false;
-    }
-    state.v2MigrationBatchRunning = false;
-    state.v2MigrationBatchDone = 0;
-    state.v2MigrationBatchTotal = 0;
-    closeSheet('#v2-migration-sheet');
-    renderTrips();
-    renderStats();
-    renderMine();
-    v2MigrationUpdateFreezeBanner();
-    toast('V2 已启用；新行程默认使用 V2');
-    return true;
-  }
-
-  function v2MigrationMoney(v) {
-    return v == null ? '数据不足' : cash(v);
-  }
-
-  function v2MigrationPreviewHtml(plan) {
-    if (!plan) return '<div class="form-tip">选择人数口径后点“预览”，查看迁移差异。</div>';
-    var issues = (plan.issues || []).map(function (x) {
-      return '<div class="trip-expense-reason' + (x.level === 'warn' ? ' warn' : '') + '">' +
-        esc(x.text) + '</div>';
-    }).join('');
-    var exp = (plan.expenses || []).map(function (e) {
-      return '<div class="trip-expense-row"><div class="trip-expense-main"><b>' + esc(e.title) +
-        '</b><small class="trip-expense-meta">' + esc(e.mode) + ' · 旧数据估算</small></div>' +
-        '<div class="trip-expense-amount">' + cash(e.amountCents / 100) + '</div></div>';
-    }).join('') || '<div class="form-tip">没有非零旧汇总费用。</div>';
-    var gs = (plan.gears || []).map(function (g) {
-      return '<div class="trip-expense-row"><div class="trip-expense-main"><b>' + esc(g.assetName || g.assetId) +
-        '</b><small class="trip-expense-meta">' + (g.costSnapshotCents == null ? '无估算快照' : '估算快照 ' + cash(g.costSnapshotCents / 100)) +
-        '</small></div></div>';
-    }).join('') || '<div class="form-tip">没有装备。</div>';
-    var diff = (plan.oldTotal != null && plan.newTotal != null) ? Math.round((plan.newTotal - plan.oldTotal) * 100) / 100 : null;
-    return '<div class="expense-preview-head"><span>' + esc(plan.trip.name) + '</span><b>' +
-      (plan.ok ? '可迁移' : '有阻塞') + '</b></div>' +
-      '<div class="expense-preview-list">旧总额：' + v2MigrationMoney(plan.oldTotal) +
-        ' · 新总额：' + v2MigrationMoney(plan.newTotal) +
-        ' · 差额：' + (diff == null ? '数据不足' : (diff > 0 ? '+' : '') + diff) + '</div>' +
-      '<div class="form-tip">人数口径：' + (plan.basis === 'excludingSelf' ? '不含自己' : '含自己') +
-        ' · 成员：' + plan.members.map(function (m) { return esc(m.name); }).join('、') + '</div>' +
-      issues + '<div class="form-section">旧费用转估算</div>' + exp +
-      '<div class="form-section">装备快照</div>' + gs;
-  }
-
-  function renderV2MigrationSheet() {
-    var list = $('#v2-migration-list');
-    if (!list) return;
-    var candidates = v2MigrationCandidates();
-    var backup = v2MigrationBackupInfo();
-    var ledger = v2MigrationLedger();
-    var audit = v2MigrationAudit();
-    var ack = v2MigrationBackupConfirmed();
-    var skipped = (DB.trips || []).filter(function (t) {
-      return t && !t.deleted && (t.demo || glStage3TripModel(t.costModel) === 2 || glStage3TripModel(t.costModel) === 99);
-    });
-    var html = '';
-    if (!candidates.length) {
-      html = '<div class="form-card"><b>没有待迁移的真实 V1 行程。</b><p class="form-tip">demo、已删除、未知模型和已迁移 V2 不计入。</p></div>';
-    } else {
-      candidates.forEach(function (t) {
-        var id = esc(t.id);
-        var basis = state.v2MigrationBasis[t.id] || '';
-        var le = ledger.entries[t.id];
-        html += '<div class="form-card">' +
-          '<div class="row"><span><b>' + esc(t.name) + '</b><small class="form-tip">' +
-            esc(t.startDate || '') + ' → ' + esc(t.endDate || '') + ' · ' + esc(t.status || '') +
-            ' · 同行 ' + Math.max(0, Math.floor(Number(t.companions) || 0)) + ' 人</small></span></div>' +
-          '<label class="row"><span>人数口径</span><select data-v2-basis="' + id + '">' +
-            '<option value=""' + (basis ? '' : ' selected') + '>请选择</option>' +
-            '<option value="includingSelf"' + (basis === 'includingSelf' ? ' selected' : '') + '>包含我自己</option>' +
-            '<option value="excludingSelf"' + (basis === 'excludingSelf' ? ' selected' : '') + '>不包含我自己</option>' +
-          '</select></label>' +
-          '<div class="expense-shared-tools">' +
-            '<button type="button" class="text-btn" data-v2-preview="' + id + '">预览</button>' +
-            '<button type="button" class="text-btn" data-v2-run="' + id + '">迁移这一条</button>' +
-          '</div>' +
-          (le ? '<p class="form-tip">台账：' + esc(le.status) + ' · ' + new Date(le.at).toLocaleString() + '</p>' : '') +
-        '</div>';
-      });
-    }
-    if (skipped.length) {
-      html += '<p class="form-tip">跳过：' + skipped.length + ' 条（demo / 已迁移 V2 / 未知模型）。</p>';
-    }
-    list.innerHTML = html;
-    var batchBox = $('#v2-migration-batch');
-    if (batchBox) {
-      var canBatch = candidates.length > 0 &&
-        audit.missingBasis === 0 &&
-        audit.blocked.length === 0 &&
-        !!backup && !!backup.sha256 && ack &&
-        !state.v2MigrationBatchRunning;
-      var batchLabel = state.v2MigrationBatchRunning
-        ? '批量迁移中… ' + state.v2MigrationBatchDone + '/' + state.v2MigrationBatchTotal
-        : '批量迁移已选口径';
-      batchBox.innerHTML = '<div class="form-card"><b>批量迁移</b>' +
-        '<p class="form-tip">待迁移 ' + candidates.length + ' 条 · 已选口径 ' + audit.selected + ' 条' +
-          (audit.missingBasis ? ' · 未选 ' + audit.missingBasis + ' 条' : '') + '</p>' +
-        '<button type="button" class="btn-main ghost" id="v2-migration-batch-btn"' +
-          (canBatch ? '' : ' disabled') + '>' + esc(batchLabel) + '</button>' +
-        (audit.missingBasis ? '<p class="form-tip">每条行程必须先选人数口径；未选不能批量。</p>' : '') +
-        (audit.blocked.length ? '<p class="form-tip migration-danger">有 ' + audit.blocked.length + ' 个阻塞项，先处理后再批量。</p>' : '') +
-        (audit.failed.length ? '<p class="form-tip">有 ' + audit.failed.length + ' 条失败台账；批量会重试，成功后覆盖台账。</p>' : '') +
-        '</div>';
-    }
-    var auditBox = $('#v2-migration-audit');
-    if (auditBox) auditBox.innerHTML = v2MigrationAuditHtml(audit);
-    var backupBox = $('#v2-migration-backup');
-    if (backupBox) {
-      if (!backup) {
-        backupBox.innerHTML = '<div class="form-card"><b>尚未建立迁移前备份</b><p class="form-tip">必须先导出完整备份；未建立时不能迁移。</p></div>';
-      } else {
-        var backupCount = (backup.trips || []).length + ' 条行程 · ' +
-          (backup.tripGear || []).length + ' 条装备 · ' + (backup.usage || []).length + ' 条 usage';
-        backupBox.innerHTML = '<div class="form-card"><b>迁移前备份已建立</b>' +
-          '<p class="form-tip">时间：' + esc(new Date(backup.at).toLocaleString()) + ' · ' + esc(backupCount) + '</p>' +
-          (backup.sha256
-            ? '<p class="form-tip migration-hash-line">SHA-256：<code class="migration-hash">' + esc(backup.sha256) + '</code></p>' +
-              '<label class="migration-ack"><input type="checkbox" data-v2-backup-ack' + (ack ? ' checked' : '') + '> 我已保存备份文件</label>'
-            : '<p class="form-tip migration-danger">这份备份没有 SHA-256，请重新导出备份。</p>') +
-          '</div>';
-      }
-    }
-    var restoreBtn = $('#v2-migration-restore-btn');
-    if (restoreBtn) restoreBtn.classList.toggle('hidden', !backup);
-    var enableBtn = $('#v2-migration-enable');
-    if (enableBtn) {
-      enableBtn.disabled = !v2MigrationCanEnable();
-      if (candidates.length) enableBtn.textContent = '完成并启用 V2（还有 ' + candidates.length + ' 条）';
-      else if (!backup) enableBtn.textContent = '请先导出备份';
-      else if (!backup.sha256) enableBtn.textContent = '备份缺少 SHA-256';
-      else if (!ack) enableBtn.textContent = '请先确认已保存备份';
-      else if (audit.failed.length) enableBtn.textContent = '先处理失败台账';
-      else enableBtn.textContent = '完成并启用 V2';
-    }
-    var tip = $('#v2-migration-tip');
-    if (tip) {
-      tip.textContent = V2_MIGRATION_ACTIVE
-        ? '迁移进行中：保存和同步已暂停；完成或恢复备份前不能新增/编辑。每条仍需先选人数口径。'
-        : 'D1=A：demo 保留 V1；迁移只处理真实 V1。每条先选人数口径并预览，再迁移；备份需 SHA-256 并确认已保存。';
-    }
-    $('#v2-migration-preview').innerHTML = v2MigrationPreviewHtml(state.v2MigrationPreview);
-    v2MigrationUpdateFreezeBanner();
-  }
-
-  function openV2MigrationSheet() {
-    state.v2MigrationPreview = null;
-    renderV2MigrationSheet();
-    openSheet('#v2-migration-sheet');
-  }
-
 
   function statusOf(it, c) {
     if (it.status === '已退役') return '已退役';
@@ -4371,7 +3376,6 @@
   }
 
   function addItemToGear(it) {
-    if (v2MigrationBlockBusinessWrite()) return;
     if (!it) return;
     var same = DB.gear.find(function (g) {
       return !g.deleted && g.name.trim() === String(it.name || '').trim();
@@ -4573,7 +3577,6 @@
 
   function saveEditor(e) {
     e.preventDefault();
-    if (v2MigrationBlockBusinessWrite()) return;
     var f = $('#editor-form');
     var el = f.elements;
 
@@ -5125,7 +4128,6 @@
   /* 把拖动结果写成 order 字段：先按当前顺序整理成完整列表，
      再把拖动的条目插到目标位置，最后统一编号 0、1、2… */
   function reorderRecord(kind, dragId, opts) {
-    if (v2MigrationBlockBusinessWrite()) return false;
     opts = opts || {};
     var recs = kind === 'asset' ? DB.items : DB.gear;
     var baseCmp = kind === 'asset' ? assetBaseCmp : gearBaseCmp;
@@ -5398,7 +4400,6 @@
 
   function saveGearEditor(e) {
     e.preventDefault();
-    if (v2MigrationBlockBusinessWrite()) return;
     var el = $('#geditor-form').elements;
     var name = el.name.value.trim();
     if (!name) { toast('请填写装备名称'); return; }
@@ -5470,7 +4471,6 @@
 
   /* 删除装备资料：只删卡，引用它的资产全部解绑、保留 */
   function removeGear(gearId) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var g = DB.gear.find(function (x) { return x.id === gearId; });
     if (!g) return;
     var refs = gearRefs(gearId);
@@ -5507,7 +4507,6 @@
 
   /* 移出资产：删掉资产这条记录并解除关联，装备库资料卡保留 */
   function removeFromAssets(id) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var it = DB.items.find(function (x) { return x.id === id; });
     if (!it || !it.catalogId) return;
     if (!confirm('把「' + it.name + '」移出资产？\n装备库里的资料卡会保留，之后两侧不再同步。')) return;
@@ -6245,10 +5244,6 @@
         mineRow('📄', '导出 CSV', 'Excel / WPS 可以直接打开', 'data-mine="csv"') +
         mineRow('🗂', '导出备份', '完整数据，换设备能恢复', 'data-mine="backup"') +
       '</div>' +
-      '<div class="mine-title">V2 迁移</div>' +
-      '<div class="mine-card">' +
-        mineRow('🚚', '升级历史行程', '把真实 V1 行程逐条迁移为 V2', 'data-mine="v2migrate"') +
-      '</div>' +
       '<div class="mine-title">通用设置</div>' +
       '<div class="mine-card">' +
         '<div class="mine-row"><span class="mine-ico">💱</span>' +
@@ -6321,7 +5316,6 @@
   }
 
   function addCat() {
-    if (v2MigrationBlockBusinessWrite()) return;
     var input = $('#cat-new');
     var name = input.value.trim();
     if (!name) { toast('先输入分类名称'); input.focus(); return; }
@@ -6337,7 +5331,6 @@
   }
 
   function renameCat(name) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var next = window.prompt('把「' + name + '」改成：', name);
     if (next == null) return;
     next = String(next).trim();
@@ -6361,7 +5354,6 @@
   }
 
   function deleteCat(name) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var all = allCats();
     if (all.length <= 1) { toast('至少保留一个分类'); return; }
     var n = 0;
@@ -7159,16 +6151,8 @@
   }
 
   function doSync(manual) {
-    if (V2_MIGRATION_ACTIVE) {
-      if (manual) toast('迁移进行中，同步已暂停');
-      return;
-    }
     if (isImportSyncHeld()) {
       if (manual) toast('导入事务/恢复中，同步已暂停');
-      return;
-    }
-    if (!STAGE3_V2_CREATE && glStage3HasV2(DB.trips)) {
-      if (manual) toast('真实环境阶段3禁止同步 v2 数据；请在隔离测试环境操作');
       return;
     }
     if (!window.Cloud || !Cloud.enabled() || !Cloud.isReady()) {
@@ -7196,10 +6180,6 @@
         if (Cloud.status() === 'blocked') { toast('本地保存失败，同步已暂停'); return; }
         var why = Cloud.lastError ? Cloud.lastError() : '';
         toast(why ? '同步已停止：' + why : '同步失败');
-        return;
-      }
-      if (!STAGE3_V2_CREATE && glStage3HasV2(merged.trips)) {
-        toast('云端包含 v2 数据，阶段3真实环境禁止写入；请在隔离测试环境处理');
         return;
       }
       var info = Cloud.lastSyncInfo ? Cloud.lastSyncInfo() : null;
@@ -7732,7 +6712,6 @@
   }
 
   function confirmImportPlan() {
-    if (v2MigrationBlockBusinessWrite()) return;
     if (pendingImportPlan) commitImportPlan(pendingImportPlan);
   }
 
@@ -7754,17 +6733,12 @@
   }
 
   function importApplyDiskState(states) {
-    if (v2MigrationBlockBusinessWrite()) return;
     if (states.db === 'new') {
       try {
         var raw = localStorage.getItem(LS);
         var obj = raw == null ? null : JSON.parse(raw);
         if (obj && Array.isArray(obj.items) && Array.isArray(obj.gear) && Array.isArray(obj.trips) &&
             Array.isArray(obj.tripGear) && Array.isArray(obj.usage) && Array.isArray(obj.templates)) {
-          if (!STAGE3_V2_CREATE && glStage3BackupHasV2(obj)) {
-            toast('恢复数据包含 v2，阶段3真实环境禁止写入；请在隔离测试环境处理');
-            return;
-          }
           DB = obj;
           syncDataModelMarker();
         }
@@ -7897,17 +6871,22 @@
       toast('备份来自更新版本的数据模型，请先升级客户端再导入');
       return null;
     }
-    /* 阶段3真实环境：含任何 v2 痕迹的备份整包拒绝，不做部分导入 */
-    if (!STAGE3_V2_CREATE && glStage3BackupHasV2(data)) {
-      toast('当前环境禁止导入 v2 数据（阶段3真实环境只读）；请在隔离测试环境导入');
-      return null;
-    }
     var keys = ['items', 'gear', 'trips', 'tripGear', 'usage', 'templates'];
     for (var k = 0; k < keys.length; k++) {
       if (data[keys[k]] != null && !Array.isArray(data[keys[k]])) { toast('备份结构不完整'); return null; }
     }
     var invalid = [];
     function arr(name) { return Array.isArray(data[name]) ? data[name] : []; }
+    /* V2 唯一业务体系：旧版 V1 备份不静默导入 */
+    var legacyTrips = arr('trips').filter(function (x) {
+      return x && typeof x === 'object' && !x.deleted && glStage3TripModel(x.costModel) === 1;
+    });
+    if (legacyTrips.length) {
+      var legacyMsg = '这个备份包含 ' + legacyTrips.length + ' 条旧版 V1 行程。' +
+        '当前版本只支持 V2 填报体系，旧版行程已不再支持导入。请使用 V2 版本的备份文件。';
+      if (window.alert) window.alert(legacyMsg); else toast(legacyMsg);
+      return null;
+    }
     function invalidObj(name, idx) { invalid.push({ label: name + '第 ' + idx + ' 项', reasons: ['不是有效对象'] }); }
     var items = [], gear = [], trips = [], tripGear = [], usage = [], templates = [];
     arr('items').forEach(function (x, idx) {
@@ -8578,7 +7557,6 @@
   }
 
   function applyCleanupPlan(plan) {
-    if (v2MigrationBlockBusinessWrite()) return false;
     if (plan.blockedBySystemTemplates) return false;
     var now = Date.now();
     applyDemoCleanup(DB, plan.demo);
@@ -8599,7 +7577,6 @@
   }
 
   function importBackup(file) {
-    if (v2MigrationBlockBusinessWrite()) return;
     readImportText(file, function (text) {
       var plan = buildBackupImportPlan(text, file && file.name ? file.name : 'JSON 备份');
       if (plan) openImportPreview(plan);
@@ -8703,67 +7680,43 @@
   }
   function tripCost(t) {
     if (!t) {
-      return { gear: null, extra: 0, total: null, per: null, missing: true, used: 0, pending: false, model: 1 };
+      return { gear: null, extra: 0, total: null, per: null, missing: true, used: 0, pending: false, model: 2 };
     }
     var stage3Model = glStage3TripModel(t.costModel);
-    /* 未知模型只读，不错误降级为 v1 */
-    if (stage3Model === 99) {
+    /* 仅支持 V2；V1 残留与未知模型一律只读，不降级计算 */
+    if (stage3Model !== 2) {
       return {
-        model: 99, gear: null, extra: 0, total: null, per: null,
+        model: stage3Model, gear: null, extra: 0, total: null, per: null,
         missing: true, used: 0, pending: false, complete: false,
         gearCents: 0, expenseCents: 0, totalCents: null, knownTotalCents: 0,
         missingGearCount: 0, expenseCount: 0, memberCount: 0,
         byCategory: { gear: 0, transport: 0, lodging: 0, food: 0, other: 0 },
         byPerson: {}, individualTotalCents: 0, multiBearerTotalCents: 0,
         multiBearerItemCount: 0, allAverageCents: null,
-        warnings: ['unknown_model'], invalidExpenses: [], invalidExpenseCents: 0
+        warnings: [stage3Model === 99 ? 'unknown_model' : 'legacy_unsupported'],
+        invalidExpenses: [], invalidExpenseCents: 0
       };
     }
-    /* 阶段2：v2 走整数分聚合；v1 保持原有浮点公式 */
-    if (stage3Model === 2) {
-      try {
-        return glV2Compute(t, tripGearOf(t.id), {
-          getUseMode: function (assetId) {
-            var asset = assetById(assetId);
-            return asset ? useModeOf(asset) : 'trip';
-          }
-        });
-      } catch (e) {
-        return {
-          model: 2, gear: 0, extra: 0, total: null, per: null,
-          missing: true, used: 0, pending: t.status !== '已完成',
-          gearCents: 0, expenseCents: 0, totalCents: null, knownTotalCents: 0,
-          complete: false, missingGearCount: 0, expenseCount: 0,
-          memberCount: Array.isArray(t.members) ? t.members.length : 0,
-          byCategory: { gear: 0, transport: 0, lodging: 0, food: 0, other: 0 },
-          byPerson: {}, individualTotalCents: 0, multiBearerTotalCents: 0,
-          multiBearerItemCount: 0, allAverageCents: null,
-          warnings: ['compute_error'], invalidExpenses: [], invalidExpenseCents: 0
-        };
-      }
+    try {
+      return glV2Compute(t, tripGearOf(t.id), {
+        getUseMode: function (assetId) {
+          var asset = assetById(assetId);
+          return asset ? useModeOf(asset) : 'trip';
+        }
+      });
+    } catch (e) {
+      return {
+        model: 2, gear: 0, extra: 0, total: null, per: null,
+        missing: true, used: 0, pending: t.status !== '已完成',
+        gearCents: 0, expenseCents: 0, totalCents: null, knownTotalCents: 0,
+        complete: false, missingGearCount: 0, expenseCount: 0,
+        memberCount: Array.isArray(t.members) ? t.members.length : 0,
+        byCategory: { gear: 0, transport: 0, lodging: 0, food: 0, other: 0 },
+        byPerson: {}, individualTotalCents: 0, multiBearerTotalCents: 0,
+        multiBearerItemCount: 0, allAverageCents: null,
+        warnings: ['compute_error'], invalidExpenses: [], invalidExpenseCents: 0
+      };
     }
-    var gear = 0, missing = false, used = 0;
-    tripGearOf(t.id).forEach(function (g) {
-      if (!g.actualUse) return;
-      var it = assetById(g.assetId);
-      var uc = unitCostOf(it);
-      if (uc == null) { missing = true; }
-      else { gear += uc; used++; }
-    });
-    var extra = num(t.transportCost) + num(t.lodgingCost) + num(t.otherCost);
-    var total = missing ? null : gear + extra;
-    var companions = Number(t.companions) || 0;
-    var per = (companions > 0 && total != null) ? total / companions : null;
-    return {
-      gear: missing ? null : gear,
-      extra: extra,
-      total: total,
-      per: per,
-      missing: missing,
-      used: used,
-      pending: t.status !== '已完成',
-      model: 1
-    };
   }
 
   /* ---------- 阶段2：v2 原子提交与快照 ---------- */
@@ -8786,10 +7739,6 @@
 
   /* 副本修改 → 一次 saveAll → 失败恢复；v2 的完成/取消/删除 usage/移除装备共用 */
   function v2CommitChange(mutator) {
-    if (!STAGE3_V2_CREATE && !v2MigrationWriteActive) {
-      toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作');
-      return false;
-    }
     var original = DB;
     var result = glV2ApplyAtomic(DB, mutator, function (next) {
       DB = next;
@@ -8910,22 +7859,10 @@
     }
   }
 
-  function setTripEditorMode(v2) {
-    var companionsRow = $('#trip-companions-row');
-    if (companionsRow) companionsRow.classList.toggle('hidden', !!v2);
-    var costSection = $('#trip-cost-section');
-    if (costSection) costSection.classList.toggle('hidden', !!v2);
-    var costCard = $('#trip-cost-card');
-    if (costCard) costCard.classList.toggle('hidden', !!v2);
-    var note = $('#trip-v2-note');
-    if (note) note.classList.toggle('hidden', !v2);
-  }
-
   function openTripEditor(t) {
-    var model = t ? glStage3TripModel(t.costModel) : (STAGE3_V2_CREATE ? 2 : 1);
-    if (v2MigrationBlockLegacy(t)) return;
-    if (model === 99) {
-      toast('此行程来自更新版本，请升级客户端后再编辑');
+    var model = t ? glStage3TripModel(t.costModel) : 2;
+    if (model !== 2) {
+      toast('旧版或未知版本行程已不支持编辑，请删除后重新建立');
       return;
     }
     state.tripEditingId = t ? t.id : null;
@@ -8940,18 +7877,11 @@
     el.endDate.value = t ? t.endDate : todayStr();
     el.type.value = t ? t.type : TRIP_TYPES[0];
     el.status.value = t ? t.status : '计划中';
-    el.companions.value = t && t.companions ? t.companions : '';
     el.location.value = t ? (t.location || '') : '';
     el.route.value = t ? (t.route || '') : '';
     el.weather.value = t ? (t.weather || '') : '';
-    el.transport.value = t ? (t.transport || '') : '';
-    el.transportCost.value = t && t.transportCost ? t.transportCost : '';
-    el.lodging.value = t ? (t.lodging || '') : '';
-    el.lodgingCost.value = t && t.lodgingCost ? t.lodgingCost : '';
-    el.otherCost.value = t && t.otherCost ? t.otherCost : '';
     el.notes.value = t ? (t.notes || '') : '';
     renderTripTemplateHint(t ? false : true);
-    setTripEditorMode(model === 2);
     openSheet('#trip-editor-sheet');
   }
 
@@ -9129,89 +8059,14 @@
 
   function saveTripEditor(e) {
     e.preventDefault();
-    if (v2MigrationBlockBusinessWrite()) return;
-    var stage3Existing = state.tripEditingId
+    var existing = state.tripEditingId
       ? (DB.trips || []).find(function (t) { return t.id === state.tripEditingId; })
       : null;
-    var stage3Model = stage3Existing
-      ? glStage3TripModel(stage3Existing.costModel)
-      : (STAGE3_V2_CREATE ? 2 : 1);
-    if (stage3Existing && stage3Model === 99) {
-      toast('此行程来自更新版本，请升级客户端后再保存');
+    if (existing && glStage3TripModel(existing.costModel) !== 2) {
+      toast('旧版或未知版本行程已不支持保存，请删除后重新建立');
       return;
     }
-    if (v2MigrationBlockLegacy(stage3Existing)) return;
-    if (stage3Model === 2) {
-      saveTripEditorV2(e, stage3Existing);
-      return;
-    }
-    var f = $('#trip-form');
-    var el = f.elements;
-    var name = String(el.name.value || '').trim();
-    var start = el.startDate.value;
-    var end = el.endDate.value;
-    if (!name) { toast('请填写行程名称'); el.name.focus(); return; }
-    if (!start || !end) { toast('请选择出发和返回日期'); return; }
-    if (end < start) { toast('返回日期不能早于出发日期'); return; }
-
-    var existing = state.tripEditingId ? (DB.trips || []).find(function (t) { return t.id === state.tripEditingId; }) : null;
-    var prevStatus = existing ? existing.status : '计划中';
-    var selectedStatus = el.status.value;
-    var needConfirm = false;
-
-    if (prevStatus === '已完成' && selectedStatus !== '已完成' && usageForTrip(existing.id).length) {
-      if (!window.confirm('改成未完成不会自动删除已经生成的使用记录。需要撤销请在行程详情里操作。继续吗？')) return;
-    }
-    if (selectedStatus === '已完成' && prevStatus !== '已完成') {
-      selectedStatus = '进行中';
-      needConfirm = true;
-    }
-
-    var now = Date.now();
-    var trip = existing || { id: uid(), createdAt: now, deleted: false };
-    trip.name = name;
-    trip.startDate = start;
-    trip.endDate = end;
-    trip.type = el.type.value;
-    trip.location = String(el.location.value || '').trim();
-    trip.route = String(el.route.value || '').trim();
-    trip.weather = String(el.weather.value || '').trim();
-    trip.transport = String(el.transport.value || '').trim();
-    trip.transportCost = num(el.transportCost.value);
-    trip.lodging = String(el.lodging.value || '').trim();
-    trip.lodgingCost = num(el.lodgingCost.value);
-    trip.otherCost = num(el.otherCost.value);
-    trip.companions = Math.max(0, Math.floor(num(el.companions.value)));
-    /* v2 的 companions 是兼容字段，必须始终等于成员数 */
-    if (existing && existing.costModel === 2) {
-      trip.companions = Array.isArray(trip.members) ? trip.members.length : trip.companions;
-    }
-    trip.notes = String(el.notes.value || '').trim();
-    trip.status = selectedStatus;
-    trip.updatedAt = now;
-    if (!existing) DB.trips.unshift(trip);
-
-    var apply = el.applyTemplate && el.applyTemplate.checked;
-    if (apply && el.templateId.value) {
-      var tpl = (DB.templates || []).find(function (x) { return x.id === el.templateId.value && !x.deleted; });
-      if (tpl) {
-        var added = applyTemplateToTrip(trip, tpl);
-        if (added.misses.length) {
-          toast('模板已套用，' + added.misses.length + ' 项没匹配到资产');
-        }
-      }
-    }
-
-    saveAll();
-    closeSheet('#trip-editor-sheet');
-    renderTrips();
-    renderStats();
-
-    if (!needConfirm && selectedStatus === '已取消' && prevStatus !== '已取消' && usageForTrip(trip.id).length) {
-      if (window.confirm('这个行程已经生成过使用记录，要一起回滚吗？')) rollbackTripUsage(trip.id);
-    }
-    openTrip(trip.id);
-    if (needConfirm) openTripConfirm(trip.id);
+    saveTripEditorV2(e, existing);
   }
 
   function templateResolveAsset(item) {
@@ -9238,38 +8093,6 @@
       if (linked) return linked;
     }
     return null;
-  }
-
-  function applyTemplateToTrip(trip, tpl) {
-    var now = Date.now();
-    var misses = [], added = 0;
-    (tpl.items || []).forEach(function (item) {
-      var asset = templateResolveAsset(item);
-      if (!asset) {
-        if (item.name) misses.push(item.name);
-        return;
-      }
-      if (tripGearFor(trip.id, asset.id)) return;
-      DB.tripGear.push({
-        id: uid(),
-        tripId: trip.id,
-        assetId: asset.id,
-        assetName: asset.name,
-        source: '模板带入',
-        planned: !!item.required,
-        actualCarry: null,
-        actualUse: null,
-        useIncrement: 1,
-        notes: item.notes || '',
-        updatedAt: now,
-        deleted: false
-      });
-      added++;
-    });
-    trip.templateMisses = misses;
-    trip.templateAdded = added;
-    trip.updatedAt = now;
-    return { added: added, misses: misses };
   }
 
   function openTrip(id) {
@@ -11336,7 +10159,10 @@
     }
   }
 
-  function renderTripDetailUnknown(t) {
+  function renderTripDetailUnsupported(t, model) {
+    var reason = model === 99
+      ? '此行程来自更新版本，当前客户端不认识这个数据模型。请升级客户端后再编辑；不要用旧版本覆盖保存。'
+      : '这是旧版 V1 行程，本版本只支持 V2 填报体系，已不再提供查看、编辑和计算。请删除该行程后重新建立。';
     $('#trip-detail-body').innerHTML =
       '<div class="trip-hero">' +
         '<div class="trip-hero-top">' +
@@ -11345,8 +10171,9 @@
             '<p>' + tripDatesText(t) + '</p></div>' +
         '</div>' +
       '</div>' +
-      '<div class="trip-readonly"><b>只读保护</b><br>此行程来自更新版本，当前客户端不认识这个数据模型。' +
-        '请升级客户端后再编辑；不要用旧版本覆盖保存。</div>';
+      '<div class="trip-readonly"><b>只读保护</b><br>' + reason + '</div>' +
+      (model === 1 ? '<div class="trip-actions"><button class="trip-act danger" data-trip-delete="' +
+        t.id + '">🗑️ 删除行程</button></div>' : '');
     var main = $('#trip-detail-main');
     if (main) {
       main.className = 'btn-main ghost';
@@ -11369,161 +10196,23 @@
     if (mainBtn) mainBtn.disabled = false;
     var stage3Model = glStage3TripModel(t.costModel);
     if (stage3Model === 2) { renderTripDetailV2(t); return; }
-    if (stage3Model === 99) { renderTripDetailUnknown(t); return; }
-    var gears = tripGearOf(t.id);
-    var plannedGears = gears.filter(function (g) { return g.planned; });
-    var plannedCount = plannedGears.length;
-    var missingWeight = plannedGears.filter(function (g) { return !assetWeightOf(assetById(g.assetId)); }).length;
-    var weight = tripWeight(t.id, true);
-    var tc = tripCost(t);
-    var statusCls = TRIP_STATUS_CLASS[t.status] || 'plan';
-    var gearHtml = gears.map(function (g) {
-      var it = assetById(g.assetId);
-      var name = it ? it.name : (g.assetName || '已删除的资产');
-      var w = assetWeightOf(it);
-      var uc = unitCostOf(it);
-      var flags = '';
-      if (t.status === '已完成') {
-        flags = '<div class="trip-flags">' +
-          '<span class="trip-flag ' + (g.actualCarry ? 'on' : '') + '">' +
-            (g.actualCarry ? '已携带' : (g.actualCarry === false ? '未携带' : '携带未确认')) + '</span>' +
-          '<span class="trip-flag use ' + (g.actualUse ? 'on' : '') + '">' +
-            (g.actualUse ? '已使用 ×' + (g.useIncrement || 1) : '未使用') + '</span>' +
-        '</div>';
-      }
-      return '<div class="trip-gear-row">' +
-        '<span class="trip-gear-ico" style="background:' + iconBg(it ? it.cat : '') + '">' +
-          iconMarkup(it ? (it.iconImg || it.icon) : '📦') + '</span>' +
-        '<div class="trip-gear-main">' +
-          '<b>' + esc(name) + '</b>' +
-          '<small>' + esc(g.source) + ' · ' + (g.planned ? '计划携带' : '未计划') +
-            (w ? ' · ' + fmtWeight(w) : '') + '</small>' +
-          flags +
-        '</div>' +
-        '<div class="trip-gear-side"><b>' + (uc == null ? '数据不足' : cash(uc)) + '</b><small>单次成本</small></div>' +
-        '<button class="trip-gear-x" data-trip-gear-del="' + g.id + '" title="移除">×</button>' +
-      '</div>';
-    }).join('');
-
-    var missHtml = (t.templateMisses && t.templateMisses.length)
-      ? '<div class="trip-miss">模板里有 ' + t.templateMisses.length + ' 项没匹配到资产：' +
-        esc(t.templateMisses.join('、')) + '<br><span>先到「资产」里补上这些物品，再回来添加。</span></div>'
-      : '';
-
-    var tripUsage = usageForTrip(t.id);
-    var usageHtml = tripUsage.map(function (u) {
-      var it = assetById(u.assetId);
-      var hist = it && it.deleted ? ' · 资产已删除' : (!it && u.assetId ? ' · 资产不存在' : '');
-      return '<div class="usage-mini">' +
-        '<div class="usage-mini-main"><b>' + esc(it ? it.name : (u.assetName || '已删除的资产')) + '</b>' +
-          '<small>' + fmtDate(u.date) + ' · ×' + (u.count || 1) + (u.notes ? ' · ' + esc(u.notes) : '') +
-            hist + '</small></div>' +
-        '<button class="text-btn danger" data-usage-del="' + u.id + '">撤销</button>' +
-      '</div>';
-    }).join('');
-
-    var meta = [];
-    if (t.location) meta.push('📍 ' + esc(t.location));
-    if (t.weather) meta.push('🌤 ' + esc(t.weather));
-    if (t.companions) meta.push('👥 ' + t.companions + ' 人');
-    meta.push('🗓 ' + tripDayCount(t) + ' 天');
-
-    var extras = [];
-    if (t.transport || t.transportCost) extras.push('交通：' + (t.transport ? esc(t.transport) + ' · ' : '') + cash(t.transportCost));
-    if (t.lodging || t.lodgingCost) extras.push('住宿：' + (t.lodging ? esc(t.lodging) + ' · ' : '') + cash(t.lodgingCost));
-    if (t.otherCost) extras.push('其他：' + cash(t.otherCost));
-
-    var costHtml =
-      '<div class="trip-cost-row"><span>装备成本' + (tc.used ? ' · ' + tc.used + ' 件实际使用' : '') + '</span><b>' +
-        costText(tc.gear, tc.pending) + '</b></div>' +
-      '<div class="trip-cost-row"><span>交通</span><b>' + cash(t.transportCost) + '</b></div>' +
-      '<div class="trip-cost-row"><span>住宿</span><b>' + cash(t.lodgingCost) + '</b></div>' +
-      '<div class="trip-cost-row"><span>其他</span><b>' + cash(t.otherCost) + '</b></div>' +
-      '<div class="trip-cost-row total"><span>总成本</span><b>' + costText(tc.total, tc.pending) + '</b></div>' +
-      '<div class="trip-cost-row"><span>人均' + (t.companions ? ' · ' + t.companions + ' 人' : '') + '</span><b>' +
-        (tc.pending ? '待完成' : (tc.per == null ? '数据不足' : cash(tc.per))) + '</b></div>' +
-      (extras.length ? '<p class="trip-cost-note">' + extras.join('<br>') + '</p>' : '');
-
-    $('#trip-detail-body').innerHTML =
-      '<div class="trip-hero">' +
-        '<div class="trip-hero-top">' +
-          '<span class="trip-hero-ico">' + (TRIP_TYPE_ICON[t.type] || '🥾') + '</span>' +
-          '<div class="trip-hero-main"><h2>' + esc(t.name) + '</h2>' +
-            '<p>' + tripDatesText(t) + ' · ' + esc(t.type) + '</p></div>' +
-          '<span class="trip-status ' + statusCls + '">' + esc(t.status) + '</span>' +
-        '</div>' +
-        '<div class="trip-hero-meta">' + meta.map(function (m) { return '<span>' + m + '</span>'; }).join('') + '</div>' +
-      '</div>' +
-      '<div class="trip-actions">' +
-        '<button class="trip-act" data-trip-edit="' + t.id + '">✏️ 编辑行程</button>' +
-        ((t.status === '计划中' || t.status === '进行中')
-          ? '<button class="trip-act" data-trip-cancel="' + t.id + '">🚫 取消行程</button>' : '') +
-        '<button class="trip-act danger" data-trip-delete="' + t.id + '">🗑️ 删除行程</button>' +
-      '</div>' +
-      '<div class="trip-section">' +
-        '<div class="trip-section-head"><div><h3>装备清单</h3><p>共 ' + gears.length + ' 件 · 计划携带 ' +
-          plannedCount + ' 件' + (weight ? ' · 计划总重 ' + fmtWeight(weight) : '') + '</p></div>' +
-          '<button class="trip-add-btn" data-trip-add-gear="1">＋ 添加装备</button></div>' +
-        (gearHtml || '<div class="trip-empty-inline">还没有装备。可以套用模板，或从资产里添加。</div>') +
-        missHtml +
-        (missingWeight ? '<div class="trip-miss">有 ' + missingWeight +
-          ' 件装备还没填重量，计划总重未计入。<br><span>到资产详情里补上重量即可，不影响保存。</span></div>' : '') +
-      '</div>' +
-      '<div class="trip-section">' +
-        '<div class="trip-section-head"><div><h3>费用</h3><p>装备按实际使用摊到这一次</p></div></div>' +
-        costHtml +
-      '</div>' +
-      (usageHtml ? '<div class="trip-section"><div class="trip-section-head"><div><h3>已生成使用记录</h3>' +
-        '<p>撤销后，资产累计次数会同步回滚</p></div></div>' + usageHtml + '</div>' : '') +
-      ((t.route || t.notes) ? '<div class="trip-section"><div class="trip-section-head"><div><h3>路线与备注</h3></div></div>' +
-        (t.route ? '<p class="trip-text">' + esc(t.route) + '</p>' : '') +
-        (t.notes ? '<p class="trip-text">' + esc(t.notes) + '</p>' : '') + '</div>' : '') +
-      '<div style="height:8px"></div>';
-
-    var main = $('#trip-detail-main');
-    if (main) {
-      main.className = 'btn-main';
-      main.removeAttribute('data-trip-start');
-      main.removeAttribute('data-trip-confirm');
-      main.removeAttribute('data-trip-reopen');
-      if (t.status === '计划中') {
-        main.textContent = '开始行程';
-        main.setAttribute('data-trip-start', t.id);
-      } else if (t.status === '进行中') {
-        main.textContent = '完成行程';
-        main.setAttribute('data-trip-confirm', t.id);
-      } else if (t.status === '已完成') {
-        main.textContent = '调整实际使用';
-        main.setAttribute('data-trip-confirm', t.id);
-      } else {
-        main.textContent = '恢复为计划中';
-        main.setAttribute('data-trip-reopen', t.id);
-      }
-    }
+    renderTripDetailUnsupported(t, stage3Model);
   }
 
   function startTrip(id) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(id);
-    if (!t || glStage3TripModel(t.costModel) === 99) return;
-    if (v2MigrationBlockLegacy(t)) return;
+    if (!t || glStage3TripModel(t.costModel) !== 2) return;
     var now = Date.now();
-    if (glStage3TripModel(t.costModel) === 2) {
-      var ok = v2CommitChange(function (next) {
-        var trip = null;
-        for (var i = 0; i < (next.trips || []).length; i++) {
-          if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
-        }
-        if (!trip) throw new Error('行程不存在');
-        trip.status = '进行中';
-        trip.updatedAt = now;
-      });
-      if (!ok) return;
-    } else {
-      t.status = '进行中';
-      t.updatedAt = now;
-      saveAll();
-    }
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      trip.status = '进行中';
+      trip.updatedAt = now;
+    });
+    if (!ok) return;
     renderTrips();
     renderStats();
     closeSheet('#trip-sheet');
@@ -11531,47 +10220,23 @@
   }
 
   function reopenTrip(id) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(id);
-    if (!t || glStage3TripModel(t.costModel) === 99) return;
-    if (v2MigrationBlockLegacy(t)) return;
+    if (!t || glStage3TripModel(t.costModel) !== 2) return;
     var now = Date.now();
-    if (glStage3TripModel(t.costModel) === 2) {
-      var ok = v2CommitChange(function (next) {
-        var trip = null;
-        for (var i = 0; i < (next.trips || []).length; i++) {
-          if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
-        }
-        if (!trip) throw new Error('行程不存在');
-        trip.status = '计划中';
-        trip.updatedAt = now;
-      });
-      if (!ok) return;
-    } else {
-      t.status = '计划中';
-      t.updatedAt = now;
-      saveAll();
-    }
+    var ok = v2CommitChange(function (next) {
+      var trip = null;
+      for (var i = 0; i < (next.trips || []).length; i++) {
+        if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+      }
+      if (!trip) throw new Error('行程不存在');
+      trip.status = '计划中';
+      trip.updatedAt = now;
+    });
+    if (!ok) return;
     renderTrips();
     renderStats();
     closeSheet('#trip-sheet');
     toastIfSaved('已恢复为计划中');
-  }
-
-  function rollbackTripUsage(tripId) {
-    if (v2MigrationBlockBusinessWrite()) return;
-    var now = Date.now();
-    (DB.usage || []).forEach(function (u) {
-      if (u && !u.deleted && u.tripId === tripId) {
-        u.deleted = true;
-        u.updatedAt = now;
-      }
-    });
-    tripGearOf(tripId).forEach(function (g) {
-      g.actualUse = false;
-      g.updatedAt = now;
-    });
-    saveAll();
   }
 
   /* 阶段2：v2 取消。回滚可选；快照一律保留；单次保存失败整体恢复 */
@@ -11612,21 +10277,9 @@
   }
 
   function cancelTrip(id) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(id);
-    if (!t || glStage3TripModel(t.costModel) === 99) return;
-    if (v2MigrationBlockLegacy(t)) return;
-    if (t.costModel === 2) { cancelTripV2(t); return; }
-    if (usageForTrip(id).length) {
-      if (window.confirm('这个行程已经生成过使用记录，要一起回滚吗？')) rollbackTripUsage(id);
-    }
-    t.status = '已取消';
-    t.updatedAt = Date.now();
-    saveAll();
-    renderTrips();
-    renderStats();
-    openTrip(id);
-    toastIfSaved('行程已取消');
+    if (!t || glStage3TripModel(t.costModel) !== 2) return;
+    cancelTripV2(t);
   }
 
   /* 阶段2：v2 移除装备。只软删除并撤 usage；快照保留，撤销可恢复 */
@@ -11702,45 +10355,14 @@
   }
 
   function removeTripGear(id) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var g = (DB.tripGear || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!g) return;
-    var trip = tripById(g.tripId);
-    if (v2MigrationBlockLegacy(trip)) return;
-    if (trip && trip.costModel === 2) { removeTripGearV2(g); return; }
-    var rec = (DB.usage || []).find(function (u) {
-      return !u.deleted && u.tripId === g.tripId && u.assetId === g.assetId;
-    });
-    var prevUse = !!g.actualUse;
-    var now = Date.now();
-    if (rec) { rec.deleted = true; rec.updatedAt = now; }
-    g.deleted = true;
-    g.actualUse = false;
-    g.updatedAt = now;
-    saveAll();
-    renderTripDetail();
-    renderTrips();
-    renderStats();
-    toastIfSaved('已从清单移除', {
-      action: '撤销',
-      onAction: function () {
-        if (v2MigrationBlockBusinessWrite()) return;
-        g.deleted = false;
-        g.actualUse = prevUse;
-        g.updatedAt = Date.now();
-        if (rec) { rec.deleted = false; rec.updatedAt = Date.now(); }
-        saveAll();
-        renderTripDetail();
-        renderTrips();
-        renderStats();
-        toastIfSaved('已恢复这件装备');
-      }
-    });
+    removeTripGearV2(g);
   }
 
   function openTripConfirm(id) {
     var t = tripById(id);
-    if (!t || glStage3TripModel(t.costModel) === 99) return;
+    if (!t || glStage3TripModel(t.costModel) !== 2) return;
     state.confirmTripId = id;
     renderTripConfirm();
     openSheet('#trip-confirm-sheet');
@@ -11896,69 +10518,9 @@
   }
 
   function confirmTrip() {
-    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(state.confirmTripId);
-    if (!t) return;
-    if (v2MigrationBlockLegacy(t)) return;
-    if (t.costModel === 2) { confirmTripV2(t); return; }
-    var gears = tripGearOf(t.id);
-    var now = Date.now();
-    gears.forEach(function (g) {
-      var carryEl = $('[data-confirm-carry="' + g.id + '"]');
-      var useEl = $('[data-confirm-use="' + g.id + '"]');
-      var incEl = $('[data-confirm-inc="' + g.id + '"]');
-      var carry = carryEl ? carryEl.checked : !!g.actualCarry;
-      var use = useEl ? useEl.checked : !!g.actualUse;
-      if (use) carry = true;
-      var inc = Math.max(1, Math.floor(Number(incEl ? incEl.value : g.useIncrement) || 1));
-      g.actualCarry = carry;
-      g.actualUse = use;
-      g.useIncrement = inc;
-      g.updatedAt = now;
-
-      var matches = (DB.usage || []).filter(function (u) {
-        return u && u.tripId === t.id && u.assetId === g.assetId;
-      });
-      var rec = matches.find(function (u) { return !u.deleted; }) || matches[0] || null;
-      if (!use) {
-        matches.forEach(function (u) {
-          if (!u.deleted) { u.deleted = true; u.updatedAt = now; }
-        });
-        return;
-      }
-      var asset = assetById(g.assetId);
-      var mode = asset ? useModeOf(asset) : 'manual';
-      /* 常用按天折算、不统计的资产不在行程里计次 */
-      if (mode === 'daily' || mode === 'none') return;
-      if (!rec) {
-        rec = {
-          id: uid(), assetId: g.assetId, assetName: asset ? asset.name : (g.assetName || ''),
-          tripId: t.id, date: t.endDate || todayStr(), count: inc,
-          source: '行程生成', notes: '', updatedAt: now, deleted: false,
-          demo: !!(asset && asset.demo)
-        };
-        DB.usage.push(rec);
-      } else {
-        rec.deleted = false;
-        rec.assetName = asset ? asset.name : (g.assetName || rec.assetName || '');
-        rec.date = t.endDate || rec.date || todayStr();
-        rec.count = inc;
-        rec.source = '行程生成';
-        rec.notes = '';
-        rec.updatedAt = now;
-      }
-      matches.forEach(function (u) {
-        if (u !== rec && !u.deleted) { u.deleted = true; u.updatedAt = now; }
-      });
-    });
-    t.status = '已完成';
-    t.updatedAt = now;
-    saveAll();
-    closeSheet('#trip-confirm-sheet');
-    renderTrips();
-    renderStats();
-    openTrip(t.id);
-    toastIfSaved('行程已完成，使用记录已生成');
+    if (!t || glStage3TripModel(t.costModel) !== 2) return;
+    confirmTripV2(t);
   }
 
   /* ---------- 手动补录 / 使用记录 ---------- */
@@ -11979,7 +10541,6 @@
 
   function saveManualUsage(e) {
     e.preventDefault();
-    if (v2MigrationBlockBusinessWrite()) return;
     var it = assetById(state.usageAssetId);
     if (!it) return;
     var mode = useModeOf(it);
@@ -12003,7 +10564,6 @@
   }
 
   function quickUse(assetId) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var it = assetById(assetId);
     if (!it) return;
     if (useModeOf(it) !== 'manual') { toast('这件物品不使用手动计数'); return; }
@@ -12020,7 +10580,6 @@
     toastIfSaved('已记 1 次使用 · ' + it.name, {
       action: '撤销',
       onAction: function () {
-        if (v2MigrationBlockBusinessWrite()) return;
         rec.deleted = true;
         rec.updatedAt = Date.now();
         saveAll();
@@ -12098,24 +10657,20 @@
   }
 
   function deleteUsageRecord(id) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var u = (DB.usage || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!u) return;
-    if (u.tripId && v2MigrationBlockLegacy(tripById(u.tripId))) return;
     if (u.tripId) {
       var usageTrip = tripById(u.tripId);
-      if (usageTrip && usageTrip.costModel === 2) { deleteUsageRecordV2(u, usageTrip); return; }
+      if (usageTrip) {
+        if (glStage3TripModel(usageTrip.costModel) !== 2) {
+          toast('旧版行程已不支持撤销，请删除该行程');
+          return;
+        }
+        deleteUsageRecordV2(u, usageTrip);
+        return;
+      }
     }
     var now = Date.now();
-    var gearSnaps = [];
-    if (u.tripId) {
-      tripGearOf(u.tripId).forEach(function (g) {
-        if (g.assetId !== u.assetId) return;
-        gearSnaps.push({ g: g, actualUse: !!g.actualUse });
-        g.actualUse = false;
-        g.updatedAt = now;
-      });
-    }
     u.deleted = true;
     u.updatedAt = now;
     saveAll();
@@ -12123,14 +10678,8 @@
     toastIfSaved('已撤销这条使用记录', {
       action: '恢复',
       onAction: function () {
-        if (v2MigrationBlockBusinessWrite()) return;
-        var ts = Date.now();
         u.deleted = false;
-        u.updatedAt = ts;
-        gearSnaps.forEach(function (s) {
-          s.g.actualUse = s.actualUse;
-          s.g.updatedAt = ts;
-        });
+        u.updatedAt = Date.now();
         saveAll();
         refreshUsageViews(u.assetId);
         toastIfSaved('已恢复这条记录');
@@ -12365,7 +10914,6 @@
 
   function saveTemplateEditor(e) {
     e.preventDefault();
-    if (v2MigrationBlockBusinessWrite()) return;
     var f = $('#tpl-form');
     var el = f.elements;
     var name = String(el.name.value || '').trim();
@@ -12396,7 +10944,6 @@
   }
 
   function deleteTemplate(id) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var t = (DB.templates || []).find(function (x) { return x.id === id && !x.deleted; });
     if (!t || t.system) return;
     if (!window.confirm('删除模板「' + t.name + '」？')) return;
@@ -12410,7 +10957,6 @@
   }
 
   function copySystemTemplate() {
-    if (v2MigrationBlockBusinessWrite()) return;
     var t = (DB.templates || []).find(function (x) { return x.id === state.tplViewId && !x.deleted; });
     if (!t) return;
     var now = Date.now();
@@ -12493,66 +11039,45 @@
   }
 
   function addPicked() {
-    if (v2MigrationBlockBusinessWrite()) return;
     var ids = Object.keys(state.pickerSelected);
     if (!ids.length) { toast('先选几件装备'); return; }
     var now = Date.now();
     if (state.pickerMode === 'trip') {
       var t = tripById(state.pickerTripId);
       if (!t) return;
-      if (v2MigrationBlockLegacy(t)) return;
-      if (glStage3TripModel(t.costModel) === 2 && !STAGE3_V2_CREATE) {
-        toast('真实环境阶段3禁止写入 v2 数据；请在隔离测试环境操作');
-        return;
-      }
       var pendingIds = ids.filter(function (id) {
         return !!assetById(id) && !tripGearFor(t.id, id);
       });
       if (!pendingIds.length) { toast('这些装备已经在清单里'); return; }
       var added = 0, extra = 0;
-      if (glStage3TripModel(t.costModel) === 2) {
-        var ok = v2CommitChange(function (next) {
-          var trip = null;
-          for (var i = 0; i < (next.trips || []).length; i++) {
-            if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
-          }
-          if (!trip) throw new Error('行程不存在');
-          var existing = Object.create(null);
-          (next.tripGear || []).forEach(function (x) {
-            if (x && x.tripId === trip.id && !x.deleted) existing[x.assetId] = true;
-          });
-          pendingIds.forEach(function (id) {
-            var it = assetById(id);
-            if (!it || existing[id]) return;
-            added++;
-            if (!isOutdoorItem(it)) extra++;
-            var gear = {
-              id: uid(), tripId: trip.id, assetId: it.id, assetName: it.name,
-              source: '手动添加', planned: true, actualCarry: null, actualUse: null,
-              useIncrement: 1, notes: '', updatedAt: now, deleted: false
-            };
-            glV2NormalizeGear(gear, trip.members, { uid: uid, now: now });
-            next.tripGear.push(gear);
-            existing[id] = true;
-          });
-          trip.updatedAt = now;
+      if (glStage3TripModel(t.costModel) !== 2) { toast('旧版行程已不支持添加装备'); return; }
+      var okAdd = v2CommitChange(function (next) {
+        var trip = null;
+        for (var i = 0; i < (next.trips || []).length; i++) {
+          if (next.trips[i] && next.trips[i].id === t.id) { trip = next.trips[i]; break; }
+        }
+        if (!trip) throw new Error('行程不存在');
+        var existing = Object.create(null);
+        (next.tripGear || []).forEach(function (x) {
+          if (x && x.tripId === trip.id && !x.deleted) existing[x.assetId] = true;
         });
-        if (!ok) return;
-      } else {
         pendingIds.forEach(function (id) {
           var it = assetById(id);
-          if (!it || tripGearFor(t.id, id)) return;
+          if (!it || existing[id]) return;
           added++;
           if (!isOutdoorItem(it)) extra++;
-          DB.tripGear.push({
-            id: uid(), tripId: t.id, assetId: it.id, assetName: it.name,
+          var gear = {
+            id: uid(), tripId: trip.id, assetId: it.id, assetName: it.name,
             source: '手动添加', planned: true, actualCarry: null, actualUse: null,
             useIncrement: 1, notes: '', updatedAt: now, deleted: false
-          });
+          };
+          glV2NormalizeGear(gear, trip.members, { uid: uid, now: now });
+          next.tripGear.push(gear);
+          existing[id] = true;
         });
-        t.updatedAt = now;
-        saveAll();
-      }
+        trip.updatedAt = now;
+      });
+      if (!okAdd) return;
       closeSheet('#picker-sheet');
       renderTripDetail();
       renderTrips();
@@ -12577,7 +11102,7 @@
   var deleteTripV2Busy = false;
 
   function deleteTripFlowV2(t, mode) {
-    if (!t || glStage3TripModel(t.costModel) !== 2 || t.deleted) return;
+    if (!t || glStage3TripModel(t.costModel) === 99 || t.deleted) return;
     if (deleteTripV2Busy) return;
     mode = mode === 'rollback' ? 'rollback' : 'keep';
     var tripSnap = { id: t.id, deleted: !!t.deleted, updatedAt: Number(t.updatedAt) || 0 };
@@ -12692,115 +11217,26 @@
   function deleteTripFlow(id) {
     var t = tripById(id);
     if (!t || glStage3TripModel(t.costModel) === 99) return;
-    if (v2MigrationBlockLegacy(t)) return;
     state.tripDeleteId = id;
-    if (glStage3TripModel(t.costModel) === 2) {
-      var v2n = usageForTrip(id).length;
-      if (!v2n) {
-        deleteTripFlowV2(t, 'keep');
-        return;
-      }
-      $('#trip-delete-name').textContent = '「' + t.name + '」已生成 ' + v2n + ' 条使用记录，删除时怎么处理？';
-      openSheet('#trip-delete-sheet');
-      return;
-    }
     var n = usageForTrip(id).length;
     if (!n) {
-      softDeleteTrip(id);
+      deleteTripFlowV2(t, 'keep');
       return;
     }
     $('#trip-delete-name').textContent = '「' + t.name + '」已生成 ' + n + ' 条使用记录，删除时怎么处理？';
     openSheet('#trip-delete-sheet');
   }
 
-  function softDeleteTrip(id, opts) {
-    if (v2MigrationBlockBusinessWrite()) return;
-    opts = opts || {};
-    var t = tripById(id);
-    if (!t) return;
-    if (glStage3TripModel(t.costModel) === 2) return; /* v2 must use deleteTripFlowV2 */
-    var now = Date.now();
-    var gearSnap = tripGearOf(id).map(function (g) {
-      return { g: g, wasDeleted: !!g.deleted, actualUse: !!g.actualUse };
-    });
-    t.deleted = true;
-    t.updatedAt = now;
-    gearSnap.forEach(function (x) { x.g.deleted = true; x.g.updatedAt = now; });
-    saveAll();
-    closeSheet('#trip-delete-sheet');
-    closeSheet('#trip-sheet');
-    closeSheet('#trip-confirm-sheet');
-    renderTrips();
-    renderStats();
-    toastIfSaved(opts.msg || '行程已删除', {
-      action: '撤销',
-      onAction: function () {
-        if (v2MigrationBlockBusinessWrite()) return;
-        var ts = Date.now();
-        t.deleted = false;
-        t.updatedAt = ts;
-        gearSnap.forEach(function (x) {
-          x.g.deleted = x.wasDeleted;
-          x.g.actualUse = x.actualUse;
-          x.g.updatedAt = ts;
-        });
-        if (opts.undo) opts.undo(ts);
-        saveAll();
-        renderTrips();
-        renderStats();
-        toastIfSaved('已恢复行程');
-      }
-    });
-  }
-
   function keepUsageAndDeleteTrip(id) {
     var t = tripById(id);
-    if (!t) return;
-    if (glStage3TripModel(t.costModel) === 2) { deleteTripFlowV2(t, 'keep'); return; }
-    var now = Date.now();
-    var snaps = [];
-    (DB.usage || []).forEach(function (u) {
-      if (!u || u.deleted || u.tripId !== id) return;
-      snaps.push({ u: u, tripId: u.tripId, source: u.source, notes: u.notes });
-      u.tripId = null;
-      u.source = '手动补录';
-      var extra = (u.notes && u.notes !== ('行程：' + t.name)) ? ' · ' + u.notes : '';
-      u.notes = '原行程：' + t.name + extra;
-      u.updatedAt = now;
-    });
-    softDeleteTrip(id, {
-      msg: '行程已删除，使用记录已保留',
-      undo: function (ts) {
-        snaps.forEach(function (s) {
-          s.u.tripId = s.tripId;
-          s.u.source = s.source;
-          s.u.notes = s.notes;
-          s.u.updatedAt = ts;
-        });
-      }
-    });
+    if (!t || glStage3TripModel(t.costModel) !== 2) return;
+    deleteTripFlowV2(t, 'keep');
   }
 
   function rollbackAndDeleteTrip(id) {
-    if (v2MigrationBlockBusinessWrite()) return;
     var t = tripById(id);
-    if (!t) return;
-    if (glStage3TripModel(t.costModel) === 2) { deleteTripFlowV2(t, 'rollback'); return; }
-    var recs = (DB.usage || []).filter(function (u) {
-      return u && !u.deleted && u.tripId === id;
-    });
-    var snaps = recs.map(function (u) { return { u: u, deleted: !!u.deleted }; });
-    var gearSnaps = tripGearOf(id).map(function (g) {
-      return { g: g, actualUse: !!g.actualUse };
-    });
-    rollbackTripUsage(id);
-    softDeleteTrip(id, {
-      msg: '行程已删除，使用记录已回滚',
-      undo: function (ts) {
-        snaps.forEach(function (s) { s.u.deleted = s.deleted; s.u.updatedAt = ts; });
-        gearSnaps.forEach(function (s) { s.g.actualUse = s.actualUse; s.g.updatedAt = ts; });
-      }
-    });
+    if (!t || glStage3TripModel(t.costModel) !== 2) return;
+    deleteTripFlowV2(t, 'rollback');
   }
 
   /* =========================================================
@@ -12985,7 +11421,6 @@
       ev.stopPropagation();
       var g = DB.gear.find(function (x) { return x.id === fav.getAttribute('data-fav'); });
       if (g) {
-        if (v2MigrationBlockBusinessWrite()) return;
         g.fav = !g.fav;
         g.updatedAt = Date.now();
         saveAll();
@@ -13258,7 +11693,6 @@
     if (el.closest('#cat-add')) { addCat(); return; }
     var catOut = el.closest('[data-cat-outdoor]');
     if (catOut) {
-      if (v2MigrationBlockBusinessWrite()) return;
       var ocName = catOut.getAttribute('data-cat-outdoor');
       if (!OUTDOOR_CATS) OUTDOOR_CATS = {};
       OUTDOOR_CATS[ocName] = !isOutdoorCat(ocName);
@@ -13278,42 +11712,6 @@
     // OPT-05：清理确认弹层
     if (el.closest('#btn-clean-run')) { confirmCleanSheet(); return; }
 
-    if (el.closest('#v2-migration-backup-btn')) { v2MigrationSaveBackup(function () { renderV2MigrationSheet(); }); return; }
-    if (el.closest('#v2-migration-restore-btn')) { v2MigrationRestoreBackup(); return; }
-    if (el.closest('#v2-migration-enable')) { v2MigrationEnable(); return; }
-    if (el.closest('#v2-migration-batch-btn')) { v2MigrationBatchRun(); return; }
-    var freezeAct = el.closest('[data-migration-freeze]');
-    if (freezeAct) {
-      var freezeMode = freezeAct.getAttribute('data-migration-freeze');
-      if (freezeMode === 'continue') openV2MigrationSheet();
-      else if (freezeMode === 'restore') v2MigrationRestoreBackup();
-      return;
-    }
-    var v2PreviewBtn = el.closest('[data-v2-preview]');
-    if (v2PreviewBtn) {
-      var pvTrip = tripById(v2PreviewBtn.getAttribute('data-v2-preview'));
-      var pvBasis = state.v2MigrationBasis[pvTrip && pvTrip.id] || '';
-      if (!pvTrip) { toast('行程不存在'); return; }
-      if (!pvBasis) { toast('请先选择人数口径'); return; }
-      var pvPlan = v2MigrationBuildPlan(pvTrip, pvBasis, Date.now());
-      state.v2MigrationPreview = pvPlan;
-      renderV2MigrationSheet();
-      return;
-    }
-    var v2RunBtn = el.closest('[data-v2-run]');
-    if (v2RunBtn) {
-      var runTrip = tripById(v2RunBtn.getAttribute('data-v2-run'));
-      if (!runTrip) { toast('行程不存在'); return; }
-      var runBasis = state.v2MigrationBasis[runTrip.id] || '';
-      if (!runBasis) { toast('请先选择人数口径'); return; }
-      if (!state.v2MigrationPreview || state.v2MigrationPreview.tripId !== runTrip.id ||
-          state.v2MigrationPreview.basis !== runBasis) {
-        state.v2MigrationPreview = v2MigrationBuildPlan(runTrip, runBasis, Date.now());
-      }
-      v2MigrationApply(runTrip.id, runBasis);
-      return;
-    }
-
     var mineAct = el.closest('[data-mine]');
     if (mineAct) {
       var mact = mineAct.getAttribute('data-mine');
@@ -13323,7 +11721,6 @@
       if (mact === 'importCsv') pickFile('.csv,text/csv', importCSV);
       if (mact === 'dedupe') openCleanSheet();
       if (mact === 'poster') openPoster();
-      if (mact === 'v2migrate') openV2MigrationSheet();
       return;
     }
 
@@ -13559,7 +11956,6 @@
   $('#btn-del').addEventListener('click', function () {
     var it = DB.items.find(function (x) { return x.id === state.detailId; });
     if (!it) return;
-    if (v2MigrationBlockBusinessWrite()) return;
     var prevGearId = it.catalogId || null;
     var linkedGear = prevGearId
       ? DB.gear.find(function (g) { return g.id === prevGearId && !g.deleted; })
@@ -13572,7 +11968,6 @@
     toastIfSaved(linkedGear ? '已删除并解绑，装备库资料卡保留' : '已删除', {
       action: '撤销',
       onAction: function () {
-        if (v2MigrationBlockBusinessWrite()) return;
         it.deleted = false;
         it.catalogId = prevGearId;
         it.updatedAt = Date.now();
@@ -13722,18 +12117,6 @@
       if (item) item.required = !!el.checked;
       return;
     }
-    if (el.hasAttribute && el.hasAttribute('data-v2-backup-ack')) {
-      if (!v2MigrationSetBackupAck(el.checked)) toast('备份确认写入失败，请重试');
-      renderV2MigrationSheet();
-      return;
-    }
-    if (el.hasAttribute && el.hasAttribute('data-v2-basis')) {
-      var vbTrip = el.getAttribute('data-v2-basis');
-      state.v2MigrationBasis[vbTrip] = el.value;
-      state.v2MigrationPreview = null;
-      renderV2MigrationSheet();
-      return;
-    }
     if (el.id === 'mine-cur') { setCur(el.value); return; }
     if (el.id === 'mine-theme') { setTheme(el.value); return; }
     if (el.id === 'poster-bg-file') {
@@ -13793,7 +12176,6 @@
   applyTheme();
   applyCur();
   renderMine();
-  v2MigrationUpdateFreezeBanner();
 
   if (window.matchMedia) {
     var mq = window.matchMedia('(prefers-color-scheme: dark)');
